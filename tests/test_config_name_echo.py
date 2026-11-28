@@ -186,3 +186,41 @@ def test_an_undecodable_drop_in_name_is_sanitized(tmp_path: Path) -> None:
     with pytest.raises(ConfigInvalidError) as info:
         load_config(str(tmp_path / "cfg" / "config.yaml"), environ={})
     assert "\udcff" not in str(info.value)
+
+
+def _cfg_with_dropins(tmp_path: Path) -> tuple[Path, Path]:
+    cfg = tmp_path / "cfg"
+    write(cfg / "config.yaml", {})
+    return cfg / "config.yaml", cfg / "config.d"
+
+
+def test_an_unreadable_drop_in_is_named_sanitized_without_a_raw_path(tmp_path: Path) -> None:
+    main, dropins = _cfg_with_dropins(tmp_path)
+    dropins.mkdir()
+    (dropins / f"10-{CANARY}\x1b[31m.yaml").mkdir()  # a directory where a file belongs
+    with pytest.raises(InternalError) as info:
+        load_config(str(main), environ={})
+    text = str(info.value)
+    assert text.startswith("10-") and text.endswith(".yaml is unreadable")
+    assert "\x1b" not in text and str(tmp_path) not in text
+
+
+def test_a_too_large_drop_in_is_named_sanitized_without_a_raw_path(tmp_path: Path) -> None:
+    main, dropins = _cfg_with_dropins(tmp_path)
+    dropins.mkdir()
+    (dropins / f"10-{CANARY}\x1b[31m.yaml").write_text("#" * (1024 * 1024 + 1), encoding="utf-8")
+    with pytest.raises(ConfigInvalidError) as info:
+        load_config(str(main), environ={})
+    text = str(info.value)
+    assert text.startswith("10-") and text.endswith(": file is too large")
+    assert "\x1b" not in text and str(tmp_path) not in text
+
+
+def test_a_config_d_that_is_a_regular_file_is_unreadable_by_the_fixed_name(
+    tmp_path: Path,
+) -> None:
+    main, dropins = _cfg_with_dropins(tmp_path)
+    dropins.write_text("x", encoding="utf-8")
+    with pytest.raises(InternalError) as info:
+        load_config(str(main), environ={})
+    assert str(info.value) == "config.d is unreadable"

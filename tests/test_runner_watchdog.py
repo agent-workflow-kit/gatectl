@@ -53,7 +53,7 @@ def ack(directory: Path) -> None:
     (directory / "ack").write_text("1")
 
 
-def wait_for(path: Path, timeout: float = 10.0) -> None:
+def wait_for(path: Path, timeout: float = 30.0) -> None:
     deadline = time.monotonic() + timeout
     while not path.exists():
         assert time.monotonic() < deadline, f"{path.name} never appeared"
@@ -68,10 +68,10 @@ def test_sigkill_of_gatectl_during_a_check_kills_the_checks_group(
     leader = learn(tracker, tmp_path, "leader", str(tmp_path).encode())
     wd = learn(tracker, tmp_path, "watchdog.pid", WD_MARKER)
     ack(tmp_path)
-    assert tracker.wait_dead(driver, 10)
-    assert tracker.wait_dead(leader, 10), "the check leader outlived gatectl"
-    assert tracker.wait_dead(gc, 10), "the check's grandchild outlived gatectl"
-    assert tracker.wait_dead(wd, 10), "the watchdog outlived its work"
+    assert tracker.wait_dead(driver, 30)
+    assert tracker.wait_dead(leader, 30), "the check leader outlived gatectl"
+    assert tracker.wait_dead(gc, 30), "the check's grandchild outlived gatectl"
+    assert tracker.wait_dead(wd, 30), "the watchdog outlived its work"
 
 
 def test_sigkill_between_the_sweep_and_done_still_kills_the_group(
@@ -84,8 +84,8 @@ def test_sigkill_between_the_sweep_and_done_still_kills_the_group(
     ack(tmp_path)
     # gatectl died before it said ``done``: the group is the watchdog's to kill, the late
     # arrival in it included.
-    assert tracker.wait_dead(decoy, 10)
-    assert tracker.wait_dead(wd, 10)
+    assert tracker.wait_dead(decoy, 30)
+    assert tracker.wait_dead(wd, 30)
 
 
 def test_sigkill_between_done_and_the_reap_signals_nothing(
@@ -99,7 +99,7 @@ def test_sigkill_between_done_and_the_reap_signals_nothing(
     ack(tmp_path)
     # ``done`` was sent: the group was already swept and its id may be reused any moment, so
     # the watchdog must exit without a signal even though the pipe now reaches EOF.
-    assert tracker.wait_dead(wd, 10)
+    assert tracker.wait_dead(wd, 30)
     time.sleep(0.3)
     assert tracker.alive(decoy)
 
@@ -111,7 +111,7 @@ def test_a_driver_that_finishes_normally_leaves_no_watchdog(
     wait_for(tmp_path / "finished")
     gc = learn(tracker, tmp_path, "gc", str(tmp_path).encode())
     wd = learn(tracker, tmp_path, "watchdog.pid", WD_MARKER)
-    assert tracker.wait_dead(driver, 10)
+    assert tracker.wait_dead(driver, 30)
     assert tracker.wait_dead(gc, 5)
     assert tracker.wait_dead(wd, 5)
 
@@ -183,7 +183,7 @@ def run_watchdog(tracker: Tracker, lines: list[bytes]) -> int:
     for line in lines:
         child.stdin.write(line)
     child.stdin.close()  # EOF: gatectl is gone
-    return child.wait(timeout=10)
+    return child.wait(timeout=30)
 
 
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs /proc")

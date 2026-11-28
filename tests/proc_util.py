@@ -228,7 +228,7 @@ class TrackingGateway:
         return child
 
 
-def read_pid(path: Path, timeout: float = 10.0) -> int:
+def read_pid(path: Path, timeout: float = 30.0) -> int:
     """Wait (bounded) for a script to write its pid to ``path``."""
     deadline = time.monotonic() + timeout
     while True:

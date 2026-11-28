@@ -37,6 +37,11 @@ if os.fork() == 0:
     open(d + '/gc', 'w').write(str(os.getpid()))
     time.sleep(60)
     os._exit(0)
+if sys.argv[2] == 'straggler':
+    for _ in range(2000):
+        if os.path.exists(d + '/gc'):
+            break
+        time.sleep(0.01)
 open(d + '/leader', 'w').write(str(os.getpid()))
 if sys.argv[2] == 'sleep':
     time.sleep(60)
