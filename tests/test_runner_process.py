@@ -185,7 +185,7 @@ def test_timeout_terminates_a_child_that_honours_sigterm_without_waiting_the_gra
     r = run(tracker, spec("import time; time.sleep(60)", timeout=0.3, kill_grace=30.0))
     assert r.status == "timeout"
     assert r.signal == 15
-    assert time.monotonic() - started < 30
+    assert time.monotonic() - started < 20
 
 
 def test_timeout_kills_a_child_that_ignores_sigterm_after_the_grace(tracker: Tracker) -> None:
@@ -194,7 +194,7 @@ def test_timeout_kills_a_child_that_ignores_sigterm_after_the_grace(tracker: Tra
     r = run(tracker, spec(code, timeout=0.3, kill_grace=0.5))
     elapsed = time.monotonic() - started
     assert (r.status, r.signal) == ("timeout", 9)
-    assert 0.8 <= elapsed < 30  # timeout + grace, not earlier
+    assert 0.8 <= elapsed < 15  # timeout + grace, not earlier
 
 
 def test_timeout_leaves_no_process_behind_including_a_grandchild_ignoring_sigterm(
