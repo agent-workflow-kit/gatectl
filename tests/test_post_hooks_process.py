@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from tests import schema_util
@@ -56,12 +55,19 @@ def start_set(tmp_path: Path, config: str) -> subprocess.Popen[bytes]:
     )
 
 
-def track(tracker: Tracker, proc: subprocess.Popen[bytes], pid_file: Path) -> int:
+def gated(pid_file: Path, gate: Path) -> str:
+    """A hook that runs until the test creates ``gate``: no sleep length races the assertions."""
+    return f"echo $$ > {pid_file}; while [ ! -e {gate} ]; do sleep 0.1; done"
+
+
+def track(
+    tracker: Tracker, proc: subprocess.Popen[bytes], pid_file: Path, marker: bytes = b"sleep"
+) -> int:
     """Record the running hook and the watchdog beside it (children of the set process)."""
     tracker.track_child(proc.pid)
     tracker.expect_survivor(proc.pid)
     hook_pid = read_pid(pid_file)
-    tracker.track_pid(hook_pid, cmdline_contains=b"sleep")
+    tracker.track_pid(hook_pid, cmdline_contains=marker)
     tracker.expect_survivor(hook_pid)
     for pid in children_of(proc.pid):
         if pid != hook_pid:
@@ -74,19 +80,19 @@ def test_the_result_is_printed_and_pipes_close_while_the_awaited_hook_still_runs
     tmp_path: Path, tracker: Tracker
 ) -> None:
     pid_file = tmp_path / "pid"
-    proc = start_set(tmp_path, config_for(tmp_path, hook(sleeper(pid_file, 3))))
+    gate = tmp_path / "gate"
+    proc = start_set(tmp_path, config_for(tmp_path, hook(gated(pid_file, gate))))
     assert proc.stdout and proc.stderr
     try:
-        t0 = time.monotonic()
-        out = proc.stdout.read()  # EOF: the caller's descriptors were pointed at /dev/null
+        out = proc.stdout.read()  # EOF while the hook is gated: the descriptors went to /dev/null
         err = proc.stderr.read()
-        to_eof = time.monotonic() - t0
-        hook_pid = track(tracker, proc, pid_file)
+        hook_pid = track(tracker, proc, pid_file, b"gate")
         assert proc.poll() is None and tracker.alive(hook_pid)  # awaited: still running
-        assert to_eof < 2.5 and err == b""
+        assert err == b""
         doc = json.loads(out)
         schema_util.assert_valid("cli/set", doc)
         assert doc["changed"] is True
+        gate.touch()  # release the hook
         assert proc.wait(timeout=15) == 0  # exits when the hook does
         assert tracker.wait_dead(hook_pid, 5.0)
     finally:

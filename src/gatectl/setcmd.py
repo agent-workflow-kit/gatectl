@@ -290,7 +290,8 @@ def handle(ctx: Context) -> Result:
     warning = None
     if loaded.shared_problems and not ctx.quiet:
         warning = "gatectl: warning config_problem: a shared key is invalid, see gatectl validate"
-    # One post-state-change per scope written (a re-enforcement that wrote nothing fires none),
+    # One post-state-change per scope whose effective state changed (a row written with the same
+    # state, such as a re-enforcement or a new row equal to the inherited state, fires none),
     # fired by the dispatcher after the result is printed and the transaction is long closed.
     after = posthooks.fire(
         [
@@ -305,6 +306,7 @@ def handle(ctx: Context) -> Result:
                 decision_id=None,
             )
             for target in changed
+            if previous_of[target] != state
         ]
     )
     return Result(

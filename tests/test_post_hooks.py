@@ -18,7 +18,7 @@ from tests import golden_hooks, schema_util
 from tests.command_util import isolate, rule
 from tests.history_util import put_decision
 from tests.outcome_util import AUTO, HUMAN, ID, OTHER, REPO, log_lines, make_config, outcome
-from tests.set_util import current_fingerprint, do_set, row, seed
+from tests.set_util import STALE, audit_lines, current_fingerprint, do_set, row, seed
 
 CANARY = "REASON-CANARY-5517"
 
@@ -302,18 +302,49 @@ def test_a_reenforcement_of_an_unchanged_state_fires_nothing(
     assert doc["changed"] is False and len(seen(out)) == 1
 
 
-def test_a_new_scope_row_equal_to_the_inherited_state_still_fires(
+def test_a_new_scope_row_equal_to_the_inherited_state_fires_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
 ) -> None:
     cmd, out = collector(tmp_path)
     config = config_with(tmp_path, {"post-state-change": [hook(cmd)]})
     seed(state_dir, "p", "*", "shadow")
     code, doc, _ = do_set(capsys, config, "p", "shadow", "--repo", REPO, *HUMAN)
-    assert code == 0 and doc["scopes_changed"] == [REPO]  # a row was written
-    [payload] = seen(out)
-    assert (payload["previous_state"], payload["state"], payload["repo"]) == (
-        "shadow", "shadow", REPO,
-    )  # fmt: skip
+    assert code == 0 and doc["scopes_changed"] == [REPO]  # a row was written and audited
+    assert seen(out) == []  # but the effective state did not change
+    assert row(state_dir, "p", REPO) is not None
+
+
+def test_a_stale_fingerprint_reenforcement_audits_but_fires_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    cmd, out = collector(tmp_path)
+    config = config_with(
+        tmp_path,
+        {"post-state-change": [hook(cmd)]},
+        p={"checks": [rule()], "state": "off"},
+    )
+    seed(state_dir, "p", "*", "enforced", fingerprint_=STALE)
+    code, doc, _ = do_set(capsys, config, "p", "enforced", *HUMAN)
+    assert code == 0 and doc["changed"] is True
+    lines = [ln for ln in audit_lines(state_dir) if ln["action"] == "state_change"]
+    assert len(lines) == 1 and lines[0]["result"]["previous_state"] == "enforced"
+    assert seen(out) == []
+
+
+def test_set_all_over_a_scope_with_no_state_difference_fires_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    cmd, out = collector(tmp_path)
+    config = config_with(
+        tmp_path,
+        {"post-state-change": [hook(cmd)]},
+        p={"checks": [rule()], "state": "shadow"},
+    )
+    code, doc, _ = do_set(
+        capsys, config, "p", "shadow", "--all", *HUMAN
+    )  # no rows: initial is shadow
+    assert code == 0 and doc["scopes_changed"] == ["*"]
+    assert seen(out) == []
 
 
 def test_set_payload_never_carries_the_reason(
