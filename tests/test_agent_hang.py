@@ -166,13 +166,15 @@ def test_an_exhausted_cleanup_budget_leaves_the_rest_to_reconcile(
     tracker: Tracker,
 ) -> None:
     fake = Fake(tmp_path, "hang", FAKE_CS_HANG_MAX="30", FAKE_CS_BEHAVIOR_STOP="hang")
+    # The clean-up limits are SHORT's 1.0 / 0.5 / 0.2 / 0.2 scaled by 4, so the first stop gets
+    # 1.6 s (not 0.4 s) to start the fake before its timeout; the ratios are what exhaust it.
     spent = agent.Limits(
-        call_timeout=1.5,
+        call_timeout=6.0,
         exec_margin=-2.0,
-        cleanup_budget=1.0,
-        kill_grace=0.5,
-        stop_grace=0.2,
-        forget_floor=0.2,
+        cleanup_budget=4.0,
+        kill_grace=2.0,
+        stop_grace=0.8,
+        forget_floor=0.8,
     )
     limits_env(monkeypatch, tracker, spent)
     doc, _ = run_check(tmp_path, capsys, cfg_for(fake))

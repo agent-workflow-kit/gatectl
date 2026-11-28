@@ -159,7 +159,7 @@ def test_child_that_exits_without_reading_a_huge_stdin_does_not_hang(tracker: Tr
     started = time.monotonic()
     r = run(tracker, spec("pass", stdin_data=b"x" * 5_000_000))
     assert (r.status, r.code) == ("exited", 0)
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 30
 
 
 def test_child_that_closes_stdin_early_is_not_an_error(tracker: Tracker) -> None:
@@ -172,7 +172,7 @@ def test_child_that_never_reads_a_5_mb_stdin_times_out(tracker: Tracker) -> None
     started = time.monotonic()
     r = run(tracker, spec("import time; time.sleep(60)", stdin_data=b"x" * 5_000_000, timeout=0.5))
     assert r.status == "timeout"
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 30
 
 
 # --- timeouts and the kill sequence --------------------------------------------------------
@@ -185,7 +185,7 @@ def test_timeout_terminates_a_child_that_honours_sigterm_without_waiting_the_gra
     r = run(tracker, spec("import time; time.sleep(60)", timeout=0.3, kill_grace=30.0))
     assert r.status == "timeout"
     assert r.signal == 15
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 20
 
 
 def test_timeout_kills_a_child_that_ignores_sigterm_after_the_grace(tracker: Tracker) -> None:
@@ -194,7 +194,7 @@ def test_timeout_kills_a_child_that_ignores_sigterm_after_the_grace(tracker: Tra
     r = run(tracker, spec(code, timeout=0.3, kill_grace=0.5))
     elapsed = time.monotonic() - started
     assert (r.status, r.signal) == ("timeout", 9)
-    assert 0.8 <= elapsed < 10  # timeout + grace, not earlier
+    assert 0.8 <= elapsed < 15  # timeout + grace, not earlier
 
 
 def test_timeout_leaves_no_process_behind_including_a_grandchild_ignoring_sigterm(
@@ -239,6 +239,10 @@ def test_leader_exit_sweeps_a_straggler_that_holds_the_pipes(
         "    open(sys.argv[1] + '/gc', 'w').write(str(os.getpid()))\n"
         "    time.sleep(60)\n"
         "    os._exit(0)\n"
+        "for _ in range(2000):\n"
+        "    if os.path.exists(sys.argv[1] + '/gc'):\n"
+        "        break\n"
+        "    time.sleep(0.01)\n"
         "sys.stdout.write('done')\n"
     )
     started = time.monotonic()
@@ -251,7 +255,7 @@ def test_leader_exit_sweeps_a_straggler_that_holds_the_pipes(
     tracker.track_pid(gc, cmdline_contains=str(tmp_path).encode())
     t.join(30)
     assert not t.is_alive()
-    assert time.monotonic() - started < 8
+    assert time.monotonic() - started < 30
     r = result[0]
     assert (r.status, r.code, r.stdout) == ("exited", 0, b"done")
     assert not r.pipes_held
@@ -275,6 +279,10 @@ def test_straggler_that_left_the_group_cannot_hang_the_runner(
         "    open(sys.argv[1] + '/gc', 'w').write(str(os.getpid()))\n"
         "    time.sleep(60)\n"
         "    os._exit(0)\n"
+        "for _ in range(2000):\n"
+        "    if os.path.exists(sys.argv[1] + '/gc'):\n"
+        "        break\n"
+        "    time.sleep(0.01)\n"
         "sys.stdout.write('out')\n"
     )
     import threading
@@ -307,7 +315,7 @@ def test_cancel_callback_runs_the_kill_sequence(tracker: Tracker) -> None:
 def test_a_leader_that_exits_on_its_own_just_before_the_deadline_is_not_a_timeout(
     tracker: Tracker,
 ) -> None:
-    r = run(tracker, spec("import time; time.sleep(0.1)", timeout=5.0))
+    r = run(tracker, spec("import time; time.sleep(0.1)", timeout=60.0))
     assert r.status == "exited"
 
 

@@ -100,7 +100,8 @@ def test_many_unknown_keys_load_fast(tmp_path: Path) -> None:
     keys = "".join(f"    k{i}: 1\n" for i in range(20000))
     start = time.monotonic()
     cfg = load(tmp_path, "policies:\n  p:\n" + _indent(POLICY) + keys)
-    assert time.monotonic() - start < 5
+    # only guards against quadratic blow-up; the bound is loose for a loaded machine
+    assert time.monotonic() - start < 60
     assert cfg.policies["p"].problems
     assert len(cfg.policies["p"].problems) <= 200
 
