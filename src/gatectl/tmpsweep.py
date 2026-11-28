@@ -89,13 +89,11 @@ def _valid_name(name: str) -> bool:
 
 
 def _pid_exists(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True  # EPERM: it exists
-    return not procinfo.is_zombie(pid)
+    """Whether a live (not zombie) process has this pid. Where there is no ``/proc`` the answer
+    cannot be given, so it is "yes": nothing is removed on a guess (TODO(#37): macOS)."""
+    if not os.path.isdir("/proc/self"):
+        return True
+    return procinfo.proc_state(pid) not in (None, "Z", "X")
 
 
 def _owner_alive(record: dict[str, Any]) -> bool:
