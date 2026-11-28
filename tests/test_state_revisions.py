@@ -7,12 +7,14 @@ level of each part lives in test_store.py, test_set.py and test_outcome_drop.py.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from gatectl import store
+from gatectl import outcomecmd, store
 from tests import schema_util
 from tests.check_util import audit_lines, decisions, do_check, log_lines, write_input
 from tests.command_util import config_file, isolate, run
@@ -100,7 +102,7 @@ def test_every_row_write_gets_a_new_rev_across_set_all_and_the_drop(
     decision_id = check(capsys, config, tmp_path)
     disagree(capsys, config, decision_id, *AUTO)  # the drop writes the third rev
     dropped = row(state_dir, "p", "*")
-    assert dropped is not None and dropped.cause == "miss"
+    assert dropped is not None and dropped.cause == "miss" and dropped.state == "shadow"
     seen.append(dropped.rev)
     sset(capsys, config, "off", "--all")  # one rev per rewritten row
     after_all = rows(state_dir, "p")
@@ -218,6 +220,32 @@ def test_a_star_drop_shows_cause_miss_and_its_time_in_the_flat_view(
     assert inherited["effective_state"] == "shadow" and inherited["effective_cause"] == "miss"
     (scope,) = flat["scopes"]
     assert scope["definition_changed"] is False  # a shadow row is never compared
+    (line,) = [
+        a
+        for a in audit_lines(state_dir)
+        if a["action"] == "state_change" and a["result"]["cause"] == "miss"
+    ]
+    schema_util.assert_valid("audit", line)
+    assert line["result"]["previous_state"] == "enforced" and line["result"]["state"] == "shadow"
+    assert line["result"]["triggered_by"] == decision_id
+
+
+def replay_chain(state_dir: Path) -> dict[str, list[dict[str, Any]]]:
+    """Replay the state_change lines in audit order: each line's previous_state must be the state
+    its scope effectively had at that point (its own last state, else the * scope's, else the
+    initial shadow), so the chain per scope has no gap and no stale claim. Returns the lines per
+    scope."""
+    current: dict[str, str] = {}
+    by_scope: dict[str, list[dict[str, Any]]] = {}
+    for line in audit_lines(state_dir):
+        if line["action"] != "state_change":
+            continue
+        scope = line["inputs"]["scope"]
+        had = current.get(scope, current.get("*", "shadow"))
+        assert line["result"]["previous_state"] == had, line
+        current[scope] = line["result"]["state"]
+        by_scope.setdefault(scope, []).append(line)
+    return by_scope
 
 
 def test_a_repo_drop_and_a_star_drop_racing_end_shadow_with_one_or_two_drops(
@@ -236,22 +264,75 @@ def test_a_repo_drop_and_a_star_drop_racing_end_shadow_with_one_or_two_drops(
     assert race([argv(repo_id), argv(star_id)]) == [0, 0]
     found = rows(state_dir, "p")
     assert found["*"].state == "shadow" and found["*"].cause == "miss"
-    assert found.get(REPO) is None or found[REPO].state == "shadow"
-    changes = [
-        a
-        for a in audit_lines(state_dir)
-        if a["action"] == "state_change" and a["result"]["cause"] == "miss"
-    ]
-    # A star drop first strands the repo decision (its row changed); a repo drop first lets the
-    # star drop proceed. Either way nothing is enforced and every row write has one audit line.
-    assert len(changes) == (len(found) if REPO in found else 1)
+    # The interleaving is read off the rows: a repo row exists iff the repo drop ran first (it
+    # then saw the enforced * row); a star drop first strands the repo decision, whose scope then
+    # inherits shadow, so its drop is skipped.
+    repo_first = REPO in found
+    if repo_first:
+        assert found[REPO].state == "shadow" and found[REPO].cause == "miss"
+        assert star.rev < found[REPO].rev < found["*"].rev
     revs = sorted(r.rev for r in found.values())
     assert len(set(revs)) == len(revs) and revs[0] > star.rev
-    events = [e["event"] for e in log_lines(state_dir)]
-    assert events == (["drop_skipped"] if len(changes) == 1 else [])
-    for line in changes:
-        schema_util.assert_valid("audit", line)
-        assert line["result"]["state"] == "shadow"
+    chain = replay_chain(state_dir)
+    assert [(x["result"]["previous_state"], x["result"]["state"]) for x in chain["*"]] == [
+        ("shadow", "enforced"),
+        ("enforced", "shadow"),
+    ]
+    assert (REPO in chain) == repo_first
+    if repo_first:
+        assert len(chain[REPO]) == 1
+        assert chain[REPO][0]["result"]["cause"] == "miss"
+        assert chain[REPO][0]["result"]["triggered_by"] == repo_id
+    assert chain["*"][1]["result"]["triggered_by"] == star_id
+    for lines in chain.values():
+        for line in lines:
+            schema_util.assert_valid("audit", line)
+    skips = [e for e in log_lines(state_dir) if e["event"] == "drop_skipped"]
+    assert len(skips) == (0 if repo_first else 1)
+    assert [e["event"] for e in log_lines(state_dir)] == [e["event"] for e in skips]
+    if skips:
+        assert skips[0]["decision_id"] == repo_id
+
+
+def test_a_competing_set_during_the_drop_check_cannot_make_the_drop_claim_a_stale_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deterministic: a ``set shadow`` is started from inside the drop's check. The drop reads and
+    writes under one write lock, so the set waits and then finds shadow already (a no-op); a drop
+    that read in one transaction and wrote in another would let the set commit in between and then
+    claim, from a stale read, to drop an enforced row."""
+    config = cfg(tmp_path)
+    sset(capsys, config, "enforced", *HUMAN)
+    decision_id = check(capsys, config, tmp_path)
+    real = outcomecmd._drop_applies
+    started: list[subprocess.Popen[bytes]] = []
+
+    def hooked(*args: Any, **kwargs: Any) -> bool:
+        applies = real(*args, **kwargs)
+        # A fresh process (a forked one would inherit this process's SQLite lock state).
+        cmd = [sys.executable, "-m", "gatectl", "set", "p", "shadow", "--config", config, *HUMAN]
+        child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        started.append(child)
+        try:  # returns at once when no lock is held; with the lock held it waits out the 2s
+            child.wait(timeout=2)  # bound, still inside the lock, below the set's 2 x 2s retry
+        except subprocess.TimeoutExpired:
+            pass
+        return applies
+
+    monkeypatch.setattr(outcomecmd, "_drop_applies", hooked)
+    assert disagree(capsys, config, decision_id, *AUTO)["state_change"] is not None
+    ((child),) = started
+    assert child.wait(timeout=60) == 0
+    assert row(state_dir, "p", "*").state == "shadow"  # type: ignore[union-attr]
+    chain = replay_chain(state_dir)
+    assert [(x["result"]["previous_state"], x["result"]["state"]) for x in chain["*"]] == [
+        ("shadow", "enforced"),
+        ("enforced", "shadow"),
+    ]
+    assert chain["*"][1]["result"]["cause"] == "miss"
 
 
 # --- set enforced on a stale row -----------------------------------------------------------------
