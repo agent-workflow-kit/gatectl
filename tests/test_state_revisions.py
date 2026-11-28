@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -309,24 +310,57 @@ def test_a_competing_set_during_the_drop_check_cannot_make_the_drop_claim_a_stal
     decision_id = check(capsys, config, tmp_path)
     real = outcomecmd._drop_applies
     started: list[subprocess.Popen[bytes]] = []
+    problems: list[str] = []
+    sentinel = tmp_path / "set-reached-the-lock"
+    # A fresh process (a forked one would inherit this process's SQLite lock state). It touches the
+    # sentinel at the moment it asks for the write lock, so the hook never guesses with a timer.
+    child_code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from gatectl import store\n"
+        "from gatectl.cli import main\n"
+        "orig = store.Store._begin\n"
+        "def begin(self):\n"
+        "    Path(sys.argv[1]).touch()\n"
+        "    orig(self)\n"
+        "store.Store._begin = begin\n"
+        "sys.exit(main(sys.argv[2:]))\n"
+    )
+    cmd = [sys.executable, "-c", child_code, str(sentinel)]
+    cmd += ["set", "p", "shadow", "--config", config, *HUMAN]
 
     def hooked(*args: Any, **kwargs: Any) -> bool:
         applies = real(*args, **kwargs)
-        # A fresh process (a forked one would inherit this process's SQLite lock state).
-        cmd = [sys.executable, "-m", "gatectl", "set", "p", "shadow", "--config", config, *HUMAN]
         child = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         started.append(child)
-        try:  # returns at once when no lock is held; with the lock held it waits out the 2s
-            child.wait(timeout=2)  # bound, still inside the lock, below the set's 2 x 2s retry
-        except subprocess.TimeoutExpired:
-            pass
+        deadline = time.monotonic() + 10
+        while not sentinel.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not sentinel.exists():
+            problems.append("the set never reached the write lock")
+            return applies
+        # Still inside the drop's lock: the set must stay blocked (it cannot finish) while it waits.
+        settle = time.monotonic() + 0.5
+        while time.monotonic() < settle:
+            if child.poll() is not None:
+                problems.append("the set finished while the drop held the write lock")
+                break
+            time.sleep(0.01)
         return applies
 
     monkeypatch.setattr(outcomecmd, "_drop_applies", hooked)
-    assert disagree(capsys, config, decision_id, *AUTO)["state_change"] is not None
-    ((child),) = started
-    assert child.wait(timeout=60) == 0
-    assert row(state_dir, "p", "*").state == "shadow"  # type: ignore[union-attr]
+    try:
+        assert disagree(capsys, config, decision_id, *AUTO)["state_change"] is not None
+        assert not problems, problems
+        ((child),) = started
+        assert child.wait(timeout=60) == 0
+    finally:
+        for proc in started:
+            if proc.poll() is None:
+                proc.terminate()  # this exact child, so a failing assertion leaves nothing running
+            proc.wait(timeout=30)
+    found = row(state_dir, "p", "*")
+    assert found is not None and found.state == "shadow"
     chain = replay_chain(state_dir)
     assert [(x["result"]["previous_state"], x["result"]["state"]) for x in chain["*"]] == [
         ("shadow", "enforced"),
