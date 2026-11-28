@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from gatectl import audit, ids, inputs
+from gatectl import audit, ids, inputs, posthooks
 from gatectl import fingerprint as fingerprint_mod
 from gatectl import store as store_mod
 from gatectl.agenthash import agent_config_hash
@@ -217,7 +217,7 @@ def handle(ctx: Context) -> Result:
     assert store is not None
     with store:
 
-        def body() -> tuple[str, str, list[str]]:
+        def body() -> tuple[str, str, list[str], dict[str, str]]:
             when = now_ts()  # inside the lock: set_at is not older than the rows it replaces
             found = {r.scope: r for r in store.rows(name, limit=store_mod._ROW_LIMIT + 1)}
             if every and len(found) > store_mod._ROW_LIMIT:
@@ -227,6 +227,7 @@ def handle(ctx: Context) -> Result:
             star_state = star.state if star is not None else initial
             targets = [STAR, *sorted(s for s in found if s != STAR)] if every else [scope]
             changed: list[str] = []
+            previous_of: dict[str, str] = {}
             records: list[dict[str, Any]] = []
             for target in targets:
                 row = found.get(target)
@@ -261,14 +262,13 @@ def handle(ctx: Context) -> Result:
                     )
                 )
                 changed.append(target)
+                previous_of[target] = previous
             # One write for every line, after every row is written: a failure appends none.
             store.append_audit_many(records)
             row = found.get(STAR if every else scope)
-            return (row.state if row is not None else star_state), state, changed
+            return (row.state if row is not None else star_state), state, changed, previous_of
 
-        previous_state, new_state, changed = store.transact(body)
-        # TODO(#31): fire the post-state-change hook for each changed scope whose state differs
-        # from its previous state (a re-enforcement fires none), after the commit.
+        previous_state, new_state, changed, previous_of = store.transact(body)
         hint = None
         if state == "enforced" and enforce_policy is not None:
             hint = _hints(loaded, enforce_policy, store, name, repo)
@@ -290,4 +290,27 @@ def handle(ctx: Context) -> Result:
     warning = None
     if loaded.shared_problems and not ctx.quiet:
         warning = "gatectl: warning config_problem: a shared key is invalid, see gatectl validate"
-    return Result(payload=payload, text=sanitize(text, 1024), stderr=warning)
+    # One post-state-change per scope written (a re-enforcement that wrote nothing fires none),
+    # fired by the dispatcher after the result is printed and the transaction is long closed.
+    after = posthooks.fire(
+        [
+            posthooks.state_change_event(
+                loaded.shared.hooks.post_state_change,
+                policy=name,
+                scope=target,
+                state=state,
+                previous_state=previous_of[target],
+                cause="set",
+                actor=str(resolved.actor),
+                decision_id=None,
+            )
+            for target in changed
+        ]
+    )
+    return Result(
+        payload=payload,
+        text=sanitize(text, 1024),
+        stderr=warning,
+        detach=after is not None,
+        after_detach=after,
+    )
