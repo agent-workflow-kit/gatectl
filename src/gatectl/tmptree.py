@@ -121,6 +121,38 @@ def _state_tmp(state_dir: Path) -> int:
     return fd
 
 
+def open_existing_tmp(state_dir: Path) -> int | None:
+    """Open ``<state_dir>/tmp`` for ``reconcile``'s read of it; nothing is created or changed.
+
+    ``None`` when the state directory or ``tmp`` does not exist. A link, a file, a directory of
+    another user or one that cannot be opened in its place is ``UnsafeTree``.
+    """
+    try:
+        state_fd = os.open(state_dir, _DIR_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise _unsafe(str(state_dir), f"the state directory is not a real directory ({e})") from e
+    try:
+        if not _mine(os.fstat(state_fd)):
+            raise _unsafe(str(state_dir), "the state directory is not owned by the current user")
+        try:
+            os.stat("tmp", dir_fd=state_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise _unsafe(str(state_dir / "tmp"), e.strerror or "cannot look at it") from e
+        return _open_dir("tmp", state_fd, str(state_dir / "tmp"))
+    finally:
+        os.close(state_fd)
+
+
+def open_directory(name: str, dir_fd: int, label: str) -> int:
+    """Open the directory ``name`` under ``dir_fd`` without following a link, as the removal
+    does: it must be owned by this user, and an unreadable one is made 0700 first."""
+    return _open_dir(name, dir_fd, label)
+
+
 def create_decision_dir(state_dir: Path, decision_id: str) -> Path:
     """Create (or reuse) ``tmp/<decision_id>/``, mode 0700, with its ``owner`` file first.
 
