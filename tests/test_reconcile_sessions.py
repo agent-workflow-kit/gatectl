@@ -520,3 +520,52 @@ def test_the_golden_output_is_printed_byte_for_byte(
     code, out, _ = run(capsys, ["reconcile", "--json", "--config", path])
     assert code == 0
     golden.assert_output("reconcile", out)
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+
+def test_a_session_listed_three_times_is_swept_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    fake = Fake(tmp_path)
+    sid = start(fake, state_dir, D1)
+    dup = entry(sid, _ours(tag_of(state_dir)))
+    cmd = inject(tmp_path, fake, [dup, dup])
+    code, doc, _ = reconcile(tmp_path, capsys, config=base_config(session_cmd=cmd))
+    assert code == 0 and (doc["sessions_stopped"], doc["sessions_forgotten"]) == (1, 1)
+    assert [v[0] for v in verbs(fake)] == ["stop", "forget"]
+
+
+def test_failing_stops_do_not_use_up_the_per_run_cap(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = Fake(tmp_path, FAKE_CS_BEHAVIOR_STOP="fail:1")
+    for decision in (D1, D2, D3, D4):
+        start(fake, state_dir, decision)
+    monkeypatch.setattr(sessionsweep, "MAX_SESSIONS", 2)
+    code, doc, _ = reconcile(tmp_path, capsys, config=cfg(fake))
+    assert code == 0 and doc["sessions_forgotten"] == 0
+    assert len([v for v in verbs(fake) if v[0] == "stop"]) == 4
+
+
+def test_the_session_sweep_stops_at_its_time_budget_with_a_warning(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tracker: Tracker,
+) -> None:
+    ticks = iter([0.0, 0.0])  # the start of the sweep, then the first session
+    env = reconcile_mod.Env(gateway=tracker.gateway(), monotonic=lambda: next(ticks, 10_000.0))
+    monkeypatch.setattr(reconcile_mod, "default_env", lambda: env)
+    fake = Fake(tmp_path)
+    for decision in (D1, D2, D3):
+        start(fake, state_dir, decision)
+    code, doc, _ = reconcile(tmp_path, capsys, config=cfg(fake))
+    assert code == 0 and doc["sessions_forgotten"] == 1
+    codes = [e["data"]["code"] for e in log_events(state_dir) if e["event"] == "warning"]
+    assert codes == ["session_budget"]

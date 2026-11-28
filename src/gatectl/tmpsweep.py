@@ -4,9 +4,12 @@ Every entry of ``<state>/tmp/`` is a directory gatectl made: ``<decision id>`` (
 base32 characters) or ``hook-<16 hex>``, with an ``owner`` file naming the process that made it.
 An entry is **dead** when that process is gone (pid, start time and boot id must all match a live
 process to count as alive) or, when there is no readable ``owner``, 10 minutes after the
-directory was last changed. Only dead entries are removed, and only through
-``tmptree.remove_tree`` (descriptor walk, links unlinked and never entered, no mount crossed,
-``owner`` last, refusal on anything unexpected).
+directory's contents were last changed (its modification time: a repair chmod does not restart
+the clock). Only dead entries are removed, and only through ``tmptree.remove_tree_at`` on the
+descriptor of ``tmp`` that was judged (descriptor walk, links unlinked and never entered, no
+mount crossed, ``owner`` last, refusal on anything unexpected). The entry is pinned by its
+device and inode from the judgment, and its ``owner`` is read again on the opened directory
+before anything in it is touched.
 
 Safety rules in this module, on top of that:
 
@@ -14,9 +17,11 @@ Safety rules in this module, on top of that:
   this user; an entry on another device than ``tmp`` (a mount) or of another user is refused;
 * an ``owner`` is read through ``O_NOFOLLOW | O_NONBLOCK``, must be a regular file of this user
   of at most 4 KiB and exactly the three keys ``pid``, ``start`` and ``boot_id`` of the right
-  types; anything else is "no readable owner" (a FIFO cannot hang the sweep);
+  types; anything else is "no readable owner" (a FIFO cannot hang the sweep). Only an absent
+  ``owner`` (or a link, which is not followed) means "no owner": any other error reading it
+  (EMFILE, EIO...) is *unknown*, treated like young and reported, never judged dead;
 * an unreadable (mode 000) entry is made 0700 through the same handle-based route the removal
-  uses (never in a dry run), so a live owner is still recognised;
+  uses (never in a dry run, where it counts as young), so a live owner is still recognised;
 * a name that is not one of the two grammars is never touched and never echoed: it is reported
   as ``tmp_unexpected_entry`` without its name (the ``hook-slot-<n>.lock`` files are ignored);
 * a refusal is returned for the caller to log; nothing here raises for a hostile tree.
@@ -26,6 +31,7 @@ Safety rules in this module, on top of that:
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -53,6 +59,7 @@ DEAD = "dead"
 YOUNG = "young"  # no readable owner and changed less than 10 minutes ago: left alone
 GONE = "gone"
 REFUSED = "refused"
+UNKNOWN = "unknown"  # the owner exists but could not be read: never removed, reported
 
 
 @dataclass(frozen=True)
@@ -134,19 +141,29 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+class _OwnerUnreadable(Exception):
+    """The ``owner`` file is there (or may be) but could not be read: not the same as absent."""
+
+
 def _read_owner(dir_fd: int) -> dict[str, Any] | None:
+    """The parsed owner, ``None`` when there is none (absent, a link, not a regular file or not
+    conforming). Any other failure raises ``_OwnerUnreadable``."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(tmptree.OWNER, flags, dir_fd=dir_fd)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:  # a link in the owner's place (O_NOFOLLOW): not an owner
+            return None
+        raise _OwnerUnreadable from e
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not _owned(info) or info.st_size > OWNER_MAX_BYTES:
             return None
         data = os.read(fd, OWNER_MAX_BYTES + 1)
-    except OSError:
-        return None
+    except OSError as e:
+        raise _OwnerUnreadable from e
     finally:
         os.close(fd)
     if len(data) > OWNER_MAX_BYTES:
@@ -154,48 +171,59 @@ def _read_owner(dir_fd: int) -> dict[str, Any] | None:
     return _parse_owner(data)
 
 
-def _judge(tmp_fd: int, tmp_dev: int, name: str, now: float, repair: bool) -> tuple[str, str]:
-    """(status, why) of one validly named entry of ``tmp``. ``why`` is fixed text for REFUSED."""
+_Identity = tuple[int, int]  # (st_dev, st_ino) of the entry as judged
+
+
+def _judge(
+    tmp_fd: int, tmp_dev: int, name: str, now: float, repair: bool
+) -> tuple[str, str, _Identity | None]:
+    """(status, why, identity) of one validly named entry of ``tmp``. ``why`` is fixed text for
+    REFUSED and UNKNOWN; ``identity`` is the device and inode the removal must find again."""
     try:
         before = os.stat(name, dir_fd=tmp_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return GONE, ""
+        return GONE, "", None
     except OSError:
-        return REFUSED, "cannot look at it"
+        return REFUSED, "cannot look at it", None
     if not stat.S_ISDIR(before.st_mode):
-        return REFUSED, "not a directory (links are not followed)"
+        return REFUSED, "not a directory (links are not followed)", None
     if not _owned(before):
-        return REFUSED, "not owned by this user"
+        return REFUSED, "not owned by this user", None
     if _device(before) != tmp_dev:
-        return REFUSED, "on another device"
+        return REFUSED, "on another device", None
+    ident = (before.st_dev, before.st_ino)
     fd: int | None
     try:
         fd = os.open(name, _DIR, dir_fd=tmp_fd)
     except PermissionError:
         fd = None
-        if repair:
-            try:
-                fd = tmptree.open_directory(name, tmp_fd, name)
-            except (tmptree.UnsafeTree, OSError):
-                fd = None
+        if not repair:
+            return YOUNG, "", ident  # the owner cannot be read without a chmod: never dead
+        try:
+            fd = tmptree.open_directory(name, tmp_fd, name)
+        except (tmptree.UnsafeTree, OSError):
+            fd = None
     except FileNotFoundError:
-        return GONE, ""
+        return GONE, "", None
     except OSError:
-        return REFUSED, "cannot open it"
+        return REFUSED, "cannot open it", None
     record = None
     try:
         if fd is not None:
             after = os.fstat(fd)
-            if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
-                return REFUSED, "changed while opening"
+            if (after.st_dev, after.st_ino) != ident:
+                return REFUSED, "changed while opening", None
             record = _read_owner(fd)
+    except _OwnerUnreadable:
+        return UNKNOWN, "the owner file could not be read", ident
     finally:
         if fd is not None:
             os.close(fd)
     if record is not None:
-        return (LIVE if _owner_alive(record) else DEAD), ""
-    changed = max(before.st_mtime, before.st_ctime)
-    return (DEAD if now - changed >= NO_OWNER_SECONDS else YOUNG), ""
+        return (LIVE if _owner_alive(record) else DEAD), "", ident
+    # The age is the directory's modification time as stat-ed before any repair: a chmod only
+    # moves ctime, and a dry run and a real run must agree on when it was created.
+    return (DEAD if now - before.st_mtime >= NO_OWNER_SECONDS else YOUNG), "", ident
 
 
 def sweep(state_dir: Path, *, dry_run: bool, now: float | None = None) -> SweepResult:
@@ -210,8 +238,15 @@ def sweep(state_dir: Path, *, dry_run: bool, now: float | None = None) -> SweepR
     if tmp_fd is None:
         return result
     try:
-        tmp_dev = os.fstat(tmp_fd).st_dev
-        real_tmp = os.path.join(os.path.realpath(state_dir), "tmp")
+        tmp_info = os.fstat(tmp_fd)
+        tmp_dev = tmp_info.st_dev
+        try:
+            there = os.stat(os.path.join(os.path.realpath(state_dir), "tmp"))
+        except OSError:
+            there = None
+        if there is None or (there.st_dev, there.st_ino) != (tmp_info.st_dev, tmp_info.st_ino):
+            result.refuse("tmp_refused", None, "the tmp directory changed while opening it")
+            return result
         try:
             with os.scandir(tmp_fd) as entries:
                 found = sorted(e.name for e in _take(entries, MAX_ENTRIES + 1))
@@ -227,11 +262,11 @@ def sweep(state_dir: Path, *, dry_run: bool, now: float | None = None) -> SweepR
             if not _valid_name(name):
                 result.refuse("tmp_unexpected_entry", None, "an entry that gatectl did not create")
                 continue
-            status, why = _judge(tmp_fd, tmp_dev, name, moment, repair=not dry_run)
-            if status == REFUSED:
+            status, why, ident = _judge(tmp_fd, tmp_dev, name, moment, repair=not dry_run)
+            if status in (REFUSED, UNKNOWN):
                 result.refuse("tmp_refused", name, why)
-            elif status == DEAD:
-                _remove(tmp_fd, real_tmp, name, dry_run, result)
+            elif status == DEAD and ident is not None:
+                _remove(tmp_fd, name, ident, dry_run, result)
     finally:
         os.close(tmp_fd)
     return result
@@ -246,13 +281,24 @@ def _take(entries: Any, limit: int) -> list[Any]:
     return out
 
 
-def _remove(tmp_fd: int, real_tmp: str, name: str, dry_run: bool, result: SweepResult) -> None:
+def _still_dead(fd: int) -> None:
+    """Read ``owner`` again on the opened directory, just before it is emptied."""
+    try:
+        record = _read_owner(fd)
+    except _OwnerUnreadable as e:
+        raise tmptree.UnsafeTree("the owner file could not be read") from e
+    if record is not None and _owner_alive(record):
+        raise tmptree.UnsafeTree("the owner is alive")
+
+
+def _remove(tmp_fd: int, name: str, ident: _Identity, dry_run: bool, result: SweepResult) -> None:
+    """A dry run reports what a real run would attempt, so its count is an upper bound: an entry
+    the real run refuses (a FIFO, a deep tree...) is refused only there."""
     if dry_run:
         result.removed += 1
         return
-    path = os.path.join(real_tmp, name)
     try:
-        tmptree.remove_tree(path)
+        tmptree.remove_tree_at(tmp_fd, name, name, expect=ident, precheck=_still_dead)
     except tmptree.UnsafeTree as e:
         result.refuse("tmp_refused", name, str(e))
         return
@@ -266,10 +312,10 @@ def _remove(tmp_fd: int, real_tmp: str, name: str, dry_run: bool, result: SweepR
 
 def decision_status(state_dir: Path, decision_id: str, *, now: float | None = None) -> str:
     """The state of ``tmp/<decision_id>/`` for the session sweep: ``live``, ``dead``, ``young``
-    (no readable owner yet), ``gone`` or ``refused`` (a bad id, or an entry that is not a plain
-    directory of this user's). Only ``dead`` and ``gone`` allow a session to be swept. The path
-    is built only from an id that passed the grammar and its realpath must be the entry itself
-    inside ``tmp`` (never a link out of it)."""
+    (no readable owner yet, or one that could not be read), ``gone`` or ``refused`` (a bad id, or
+    an entry that is not a plain directory of this user's). Only ``dead`` and ``gone`` allow a
+    session to be swept. The path is built only from an id that passed the grammar and its
+    realpath must be the entry itself inside ``tmp`` (never a link out of it)."""
     if not isinstance(decision_id, str) or not ids.is_decision_id(decision_id):
         return REFUSED
     moment = time.time() if now is None else now
@@ -284,7 +330,7 @@ def decision_status(state_dir: Path, decision_id: str, *, now: float | None = No
         entry = os.path.join(real_tmp, decision_id)
         if os.path.lexists(entry) and os.path.realpath(entry) != entry:
             return REFUSED
-        status, _ = _judge(tmp_fd, os.fstat(tmp_fd).st_dev, decision_id, moment, repair=False)
-        return status
+        status, _, _ = _judge(tmp_fd, os.fstat(tmp_fd).st_dev, decision_id, moment, repair=False)
+        return YOUNG if status == UNKNOWN else status
     finally:
         os.close(tmp_fd)

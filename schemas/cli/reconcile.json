@@ -30,7 +30,7 @@
     "tmp_removed": {
       "type": "integer",
       "minimum": 0,
-      "description": "tmp directories removed whose owner was dead."
+      "description": "tmp directories removed whose owner was dead. In a dry run, those a real run would attempt: an upper bound, since a real run refuses an entry it finds unsafe."
     },
     "cache_expired": {
       "type": "integer",
@@ -40,10 +40,11 @@
     "overdue": {
       "type": "integer",
       "minimum": 0,
-      "description": "Live slot holders past their expires_at; reported, never freed."
+      "description": "Live slot holders past their expires_at; reported, never freed. The full count (overdue_holders lists at most 100; holders beyond the first 10000 slot rows are not seen)."
     },
     "overdue_holders": {
       "type": "array",
+      "maxItems": 100,
       "items": {
         "type": "object",
         "properties": {
@@ -61,7 +62,7 @@
           "pid"
         ]
       },
-      "description": "decision_id and PID of each overdue holder, so an operator can kill -9 that exact PID."
+      "description": "decision_id and PID of the first (at most 100) overdue holders, of the full count in overdue, so an operator can kill -9 that exact PID."
     }
   },
   "additionalProperties": false,

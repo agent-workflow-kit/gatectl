@@ -369,3 +369,139 @@ def test_the_status_of_a_link_or_a_bad_id_is_never_dead_or_gone(
 
 def test_the_status_without_a_tmp_directory_is_gone(tmp_path: Path) -> None:
     assert tmpsweep.decision_status(tmp_path / "none", DEAD) == "gone"
+
+
+# --- review round 1 ------------------------------------------------------------------------
+
+
+def _owner_open_fails(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    real = os.open
+
+    def fake(path: Any, *args: Any, **kwargs: Any) -> int:
+        if path == "owner" and kwargs.get("dir_fd") is not None:
+            raise OSError(code, os.strerror(code))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fake)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_an_owner_that_cannot_be_opened_for_a_reason_other_than_absence_is_never_dead(
+    state: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    import errno
+
+    d = make(state, LIVE, live_owner())  # a live owner whose file cannot be opened right now
+    old = time.time() - 5000
+    os.utime(d, (old, old))
+    _owner_open_fails(monkeypatch, errno.EMFILE)
+    result = sweep(state, dry_run=dry_run, late=5000)
+    assert result.removed == 0
+    assert names(state) == [LIVE]
+    assert (d / "owner").exists()
+    [refusal] = result.refusals
+    assert (refusal.code, refusal.name) == ("tmp_refused", LIVE)
+    assert tmpsweep.decision_status(state, LIVE, now=time.time() + 5000) not in ("gone", "dead")
+
+
+def test_an_entry_swapped_after_it_was_judged_is_not_removed(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make(state, DEAD, dead_owner())
+    real = tmptree.remove_tree_at
+
+    def swap(*args: Any, **kwargs: Any) -> None:
+        d.rename(state / "tmp" / "aside")
+        new = make(state, DEAD, live_owner())
+        (new / "canary").write_text("keep")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(tmptree, "remove_tree_at", swap)
+    result = sweep(state)
+    assert result.removed == 0
+    assert (state / "tmp" / DEAD / "canary").read_text() == "keep"
+    assert [r.code for r in result.refusals] == ["tmp_refused"]
+
+
+def test_an_owner_that_became_live_after_it_was_judged_keeps_the_directory(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = make(state, DEAD, dead_owner())
+    real = tmptree.remove_tree_at
+
+    def revive(*args: Any, **kwargs: Any) -> None:
+        (d / "owner").write_text(json.dumps(live_owner()))
+        (d / "canary").write_text("keep")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(tmptree, "remove_tree_at", revive)
+    result = sweep(state)
+    assert result.removed == 0
+    assert (d / "canary").read_text() == "keep"
+    assert [r.code for r in result.refusals] == ["tmp_refused"]
+
+
+def test_a_tmp_directory_swapped_for_a_link_after_judging_touches_nothing_outside(
+    state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    victim = outside / DEAD
+    victim.mkdir(mode=0o700)
+    (victim / "owner").write_text(json.dumps(dead_owner()))
+    (victim / "canary").write_text("keep")
+    make(state, DEAD, dead_owner())
+    real = tmptree.remove_tree_at
+
+    def swap(*args: Any, **kwargs: Any) -> None:
+        (state / "tmp").rename(state / "tmp-aside")
+        os.symlink(outside, state / "tmp")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(tmptree, "remove_tree_at", swap)
+    sweep(state)
+    assert (victim / "canary").read_text() == "keep"
+    assert (victim / "owner").exists()
+
+
+def test_a_dry_run_counts_a_directory_a_real_run_refuses(state: Path) -> None:
+    d = make(state, DEAD)
+    os.mkfifo(d / "owner")  # no usable owner, old enough: dead for the judgment
+    assert sweep(state, dry_run=True, late=601).removed == 1  # an upper bound
+    real = sweep(state, late=601)
+    assert real.removed == 0
+    assert [r.code for r in real.refusals] == ["tmp_refused"]
+    assert names(state) == [DEAD]
+
+
+def test_an_unreadable_directory_is_young_in_a_dry_run_so_its_session_is_kept(
+    state: Path,
+) -> None:
+    d = make(state, DEAD, dead_owner())
+    d.chmod(0)
+    try:
+        late = time.time() + 5000
+        assert tmpsweep.decision_status(state, DEAD, now=late) == "young"
+        assert sweep(state, dry_run=True, late=5000).removed == 0
+    finally:
+        d.chmod(0o700)
+
+
+def test_the_ten_minutes_ignore_a_ctime_bump_so_dry_and_real_runs_agree(state: Path) -> None:
+    d = make(state, DEAD)
+    old = time.time() - 1000
+    os.utime(d, (old, old))
+    d.chmod(0o700)  # ctime is now; the directory was created long ago
+    assert sweep(state, dry_run=True).removed == 1
+    assert sweep(state).removed == 1
+
+
+def test_an_old_ownerless_mode_000_directory_is_removed_in_the_same_real_run(
+    state: Path,
+) -> None:
+    d = make(state, DEAD)
+    old = time.time() - 1000
+    os.utime(d, (old, old))
+    d.chmod(0)
+    assert sweep(state).removed == 1
+    assert names(state) == []

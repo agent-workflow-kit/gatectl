@@ -41,6 +41,7 @@ class Env:
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
     limits: sessionsweep.Limits = field(default_factory=sessionsweep.Limits)
     now: Callable[[], datetime] = lambda: datetime.now(UTC)  # noqa: E731
+    monotonic: Callable[[], float] = time.monotonic  # the session sweep's time budget
 
 
 def default_env() -> Env:
@@ -139,6 +140,7 @@ def _sessions(loaded: LoadedConfig, env: Env, state_dir: Any, dry: bool, report:
         state_dir,
         dry_run=dry,
         limits=env.limits,
+        monotonic=env.monotonic,
     )
     report.sessions_checked = done.checked
     report.list_failed = done.list_failed

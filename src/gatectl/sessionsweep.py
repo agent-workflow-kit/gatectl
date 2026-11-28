@@ -16,12 +16,16 @@ call has a 15 s timeout: the grace, the SIGKILL and the wait for the final run) 
 the next run (no ``forget`` of something that may still run). Every call goes through the
 gateway with the argv builders, the environment and the bounded, strictly parsed ``list`` of
 ``agent.py``; nothing a session tool prints is echoed. At most ``MAX_SESSIONS`` sessions are
-swept per run. A ``--dry-run`` lists and counts, and stops and forgets nothing.
+swept per run, counting only those whose ``forget`` succeeded (failing ones do not starve the
+rest), a session id listed twice is swept once, and the whole sweep has a wall-clock budget of
+``BUDGET_SECONDS`` (``session_budget`` warning when it ends the loop). A ``--dry-run`` lists and
+counts, and stops and forgets nothing.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,7 +33,8 @@ from gatectl import agent, ids, runner, tmpsweep
 from gatectl.gateway import Gateway
 from gatectl.tmpsweep import Refusal
 
-MAX_SESSIONS = 100  # swept per run; the rest wait for the next one
+MAX_SESSIONS = 100  # swept (forgotten) per run; the rest wait for the next one
+BUDGET_SECONDS = 120.0  # wall clock for the whole session sweep
 _LIST_CAP = 1024 * 1024
 _MAX_INSPECTED = 5000  # listing entries looked at
 _MAX_LABELS = 64
@@ -103,6 +108,7 @@ def sweep(
     *,
     dry_run: bool,
     limits: Limits,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> SweepResult:
     result = SweepResult()
     env = agent.session_env(environ)
@@ -140,11 +146,14 @@ def sweep(
         return result
     result.checked = True
 
-    swept = 0
+    deadline = monotonic() + BUDGET_SECONDS
+    swept = 0  # sessions whose forget succeeded
+    seen: set[str] = set()
     for item in items[:_MAX_INSPECTED]:
         found = _candidate(item, tag)
-        if found is None:
+        if found is None or found.session_id in seen:
             continue
+        seen.add(found.session_id)
         if tmpsweep.decision_status(state_dir, found.decision_id) not in (
             tmpsweep.DEAD,
             tmpsweep.GONE,
@@ -152,7 +161,9 @@ def sweep(
             continue  # a live (or not yet readable) owner, or something we refuse to judge
         if swept >= MAX_SESSIONS:
             break
-        swept += 1
+        if monotonic() >= deadline:
+            result.note("session_budget", None, "the session sweep ran out of time")
+            break
         if not found.final:
             if dry_run:
                 result.stopped += 1
@@ -169,6 +180,7 @@ def sweep(
                 continue  # it may still run: never forgotten from under it
         if dry_run:
             result.forgotten += 1
+            swept += 1
         elif ok(
             call(
                 [
@@ -184,6 +196,7 @@ def sweep(
             )
         ):
             result.forgotten += 1
+            swept += 1
         else:
             result.note("session_forget_failed", found.decision_id, "forget did not succeed")
     return result

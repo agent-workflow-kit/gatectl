@@ -19,6 +19,7 @@ import os
 import secrets
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from gatectl import ids, procinfo
@@ -403,23 +404,45 @@ def remove_tree(path: Path | str) -> None:
     try:
         if not _mine(os.fstat(parent_fd)):
             raise _unsafe(parent_label, "not owned by this user")
-        try:
-            os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return
-        except OSError as e:
-            raise _unsafe(label, e.strerror or "cannot look at it") from e
-        fd = _open_dir(name, parent_fd, label)
-        try:
-            _empty(fd, os.fstat(fd).st_dev, 0, True, label)
-        finally:
-            os.close(fd)
-        try:
-            os.rmdir(name, dir_fd=parent_fd)
-        except OSError as e:
-            raise _unsafe(label, e.strerror or "cannot remove") from e
+        remove_tree_at(parent_fd, name, label)
     finally:
         os.close(parent_fd)
+
+
+def remove_tree_at(
+    parent_fd: int,
+    name: str,
+    label: str,
+    expect: tuple[int, int] | None = None,
+    precheck: Callable[[int], None] | None = None,
+) -> None:
+    """Remove the tree ``name`` under the already opened and judged ``parent_fd``; no-op if missing.
+
+    The child is opened without following a link. ``expect`` is the ``(st_dev, st_ino)`` the
+    caller judged: a different directory in its place is ``UnsafeTree`` and nothing is removed.
+    ``precheck`` is called with the opened child before anything in it is touched and may raise
+    ``UnsafeTree`` to stop (``reconcile`` re-reads the owner there). No path is resolved again.
+    """
+    try:
+        os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise _unsafe(label, e.strerror or "cannot look at it") from e
+    fd = _open_dir(name, parent_fd, label)
+    try:
+        info = os.fstat(fd)
+        if expect is not None and (info.st_dev, info.st_ino) != expect:
+            raise _unsafe(label, "changed since it was judged")
+        if precheck is not None:
+            precheck(fd)
+        _empty(fd, info.st_dev, 0, True, label)
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except OSError as e:
+        raise _unsafe(label, e.strerror or "cannot remove") from e
 
 
 def _empty(fd: int, dev: int, depth: int, top: bool, label: str) -> None:
