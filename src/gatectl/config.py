@@ -208,21 +208,27 @@ _CUSTOM_CODES = frozenset({"invalid_value", "invalid_rule", "glob_too_long", "ba
 # --- reading files ------------------------------------------------------------------------------
 
 
-def _file_label(path: str) -> str:
-    return sanitize(os.path.basename(path), 64) or "config"
+_EXPLICIT_LABEL = "the --config file"
+_DEFAULT_LABEL = "config.yaml"  # the default path always ends in this fixed name
+_DIR_LABEL = "config.d"
 
 
-def _unreadable(path: str) -> InternalError:
-    # An unreadable config is an unknown state (exit 1). The message never carries the path:
-    # it may be a raw flag value.
-    return InternalError(f"config file is unreadable: {_file_label(path)}")
+def _dropin_label(name: str) -> str:
+    """A drop-in is named by its sanitized, capped directory-listing name (never by an argument)."""
+    return sanitize(name, 64) or "a config.d file"
 
 
-def _invalid(path: str, what: str) -> ConfigInvalidError:
-    return ConfigInvalidError(f"{_file_label(path)}: {what}")
+def _unreadable(label: str) -> InternalError:
+    # An unreadable config is an unknown state (exit 1). ``label`` is a fixed text or a name from
+    # a directory listing, never a caller-supplied path (see _load_files).
+    return InternalError(f"{label} is unreadable")
 
 
-def _read_file(path: str, budget: int) -> bytes:
+def _invalid(label: str, what: str) -> ConfigInvalidError:
+    return ConfigInvalidError(f"{label}: {what}")
+
+
+def _read_file(path: str, label: str, budget: int) -> bytes:
     """Read a regular file of at most ``MAX_CONFIG_BYTES`` (and ``budget``) bytes.
 
     Opened without blocking (a FIFO cannot hang the open) and checked after the open (a device,
@@ -231,29 +237,29 @@ def _read_file(path: str, budget: int) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
-        raise _unreadable(path) from exc
+        raise _unreadable(label) from exc
     try:
         try:
             st = os.fstat(fd)
         except OSError as exc:
-            raise _unreadable(path) from exc
+            raise _unreadable(label) from exc
         if not stat.S_ISREG(st.st_mode):
-            raise _unreadable(path)
+            raise _unreadable(label)
         limit = min(MAX_CONFIG_BYTES, budget)
         if st.st_size > limit:
-            raise _invalid(path, "file is too large")
+            raise _invalid(label, "file is too large")
         chunks: list[bytes] = []
         total = 0
         while True:
             try:
                 chunk = os.read(fd, 65536)
             except OSError as exc:
-                raise _unreadable(path) from exc
+                raise _unreadable(label) from exc
             if not chunk:
                 break
             total += len(chunk)
             if total > limit:  # grew while reading
-                raise _invalid(path, "file is too large")
+                raise _invalid(label, "file is too large")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -365,11 +371,11 @@ def _encodable(text: str) -> bool:
     return True
 
 
-def _parse(data: bytes, path: str) -> dict[str, Any]:
+def _parse(data: bytes, label: str) -> dict[str, Any]:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise _invalid(path, "file is not valid UTF-8") from exc
+        raise _invalid(label, "file is not valid UTF-8") from exc
     try:
         loader = _Loader(text)
         try:
@@ -378,21 +384,21 @@ def _parse(data: bytes, path: str) -> dict[str, Any]:
             loader.dispose()
     except _Rejected as exc:
         where = "" if exc.line is None else f" at line {exc.line}"
-        raise _invalid(path, f"{exc.reason}{where}") from None
+        raise _invalid(label, f"{exc.reason}{where}") from None
     except yaml.MarkedYAMLError as exc:
         mark = exc.problem_mark or exc.context_mark
         where = "" if mark is None else f" at line {mark.line + 1}, column {mark.column + 1}"
-        raise _invalid(path, f"invalid YAML{where}") from None
+        raise _invalid(label, f"invalid YAML{where}") from None
     except yaml.YAMLError:
-        raise _invalid(path, "invalid YAML (unsupported characters)") from None
+        raise _invalid(label, "invalid YAML (unsupported characters)") from None
     except (RecursionError, ValueError, OverflowError, MemoryError):
-        raise _invalid(path, "cannot be parsed as YAML") from None
+        raise _invalid(label, "cannot be parsed as YAML") from None
     if tree is None:
         return {}
     if not _check_tree(tree):
-        raise _invalid(path, "contains a value that is not plain data")
+        raise _invalid(label, "contains a value that is not plain data")
     if not isinstance(tree, dict):
-        raise _invalid(path, "the top level must be a map")
+        raise _invalid(label, "the top level must be a map")
     return tree
 
 
@@ -430,17 +436,18 @@ def default_config_path(environ: Mapping[str, str]) -> Path:
     return _home(environ) / ".config" / "gatectl" / "config.yaml"
 
 
-def _dropins(directory: str) -> list[str]:
+def _dropins(directory: str) -> list[tuple[str, str]]:
+    """The drop-ins as ``(path, label)`` pairs, sorted by name."""
     try:
         with os.scandir(directory) as it:
             names = [e.name for e in it if e.name.endswith(".yaml") and not e.name.startswith(".")]
     except FileNotFoundError:
         return []
     except OSError as exc:
-        raise _unreadable(directory) from exc
+        raise _unreadable(_DIR_LABEL) from exc
     if len(names) > MAX_DROPINS:
         raise ConfigInvalidError("config.d has too many files")
-    return [os.path.join(directory, n) for n in sorted(names)]
+    return [(os.path.join(directory, n), _dropin_label(n)) for n in sorted(names)]
 
 
 def _load_files(config_path: str | None, environ: Mapping[str, str]) -> dict[str, Any]:
@@ -452,17 +459,23 @@ def _load_files(config_path: str | None, environ: Mapping[str, str]) -> dict[str
     )
     budget = MAX_TOTAL_BYTES
     merged: dict[str, Any] = {}
-    files: list[tuple[str, bool]] = [(main, explicit)]
-    files += [(p, True) for p in _dropins(os.path.join(os.path.dirname(main), "config.d"))]
-    for path, must_exist in files:
+    # Each file is named in errors by a label that is never a caller-supplied value: a fixed text
+    # for the explicit file, the fixed default name, or a drop-in name from the directory listing.
+    files: list[tuple[str, str, bool]] = [
+        (main, _EXPLICIT_LABEL if explicit else _DEFAULT_LABEL, explicit)
+    ]
+    files += [
+        (p, label, True) for p, label in _dropins(os.path.join(os.path.dirname(main), "config.d"))
+    ]
+    for path, label, must_exist in files:
         try:
-            data = _read_file(path, budget)
+            data = _read_file(path, label, budget)
         except InternalError as exc:
             if not must_exist and not os.path.lexists(path):
                 continue
             raise exc
         budget -= len(data)
-        merged = _merge(merged, _parse(data, path))
+        merged = _merge(merged, _parse(data, label))
     return merged
 
 
