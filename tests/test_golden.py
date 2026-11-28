@@ -27,8 +27,7 @@ COMMAND_OF = {
     # policies (stored view) is real (#15): see tests/test_policies_stored.py::
     # test_the_stored_view_is_golden (a populated ``records`` item, #29).
     # validate is real (#10): see test_validate_prints_its_golden_files_byte_for_byte
-    # todo(#32): replace the stub with the real reconcile output
-    "reconcile": "reconcile",
+    # reconcile is real (#32): see tests/test_reconcile_sessions.py::test_the_golden_output_...
     # todo(#33): replace the stub with the real prune output
     "prune": "prune",
     # todo(#34): replace the stub with the real cron output
