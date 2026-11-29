@@ -246,7 +246,6 @@ def _delete(
 ) -> _Counts:
     counts = _Counts()
     first = True
-    fresh: dict[tuple[Any, Any], str | None | _Untrusted] = {}
 
     def settle() -> None:
         nonlocal first
@@ -257,11 +256,9 @@ def _delete(
     for group, n in plan.doomed:
         assert cutoff is not None
         policy, scope, fp = group
-        # The plan is older than this group's deletion: re-read the config once per (policy,
-        # scope), so a revert or edit since the plan never deletes what is current now.
-        if (policy, scope) not in fresh:
-            fresh[(policy, scope)] = _fresh(reload, policy, scope)
-        now_current = fresh[(policy, scope)]
+        # The plan is older than this group's deletion: re-read the config before every group,
+        # so a revert or edit since the plan never deletes what is current now.
+        now_current = _fresh(reload, policy, scope)
         if isinstance(now_current, _Untrusted):
             if isinstance(policy, str) and ids.is_policy_name(policy):
                 plan.skipped = sorted({*plan.skipped, policy})
@@ -306,16 +303,22 @@ def _decision_batch(
 ) -> tuple[int, int]:
     """Delete these decisions (by primary key) and their outcomes, each only if it still
     matches the group and the cutoff."""
-    live = (
-        f"id IN ({_marks(len(keys))}) AND policy = ? AND scope = ? AND fingerprint = ? AND time < ?"
-    )
+    outcomes_sql, decisions_sql = _batch_sql(len(keys))
     args = (*keys, *group, cutoff)
-    outcomes = store.execute(
-        f"DELETE FROM outcomes WHERE decision_id IN (SELECT id FROM decisions WHERE {live})",  # noqa: S608
-        args,
-    )
-    decisions = store.execute(f"DELETE FROM decisions WHERE {live}", args)  # noqa: S608
+    outcomes = store.execute(outcomes_sql, args)
+    decisions = store.execute(decisions_sql, args)
     return decisions, outcomes
+
+
+def _batch_sql(n: int) -> tuple[str, str]:
+    """The outcomes and decisions DELETE for ``n`` ids. The unary plus on every term but ``id``
+    stops SQLite choosing ``decisions_by_policy`` (which walks all old rows of the policy and
+    scope under the write lock): the primary key is the only access path."""
+    live = f"id IN ({_marks(n)}) AND +policy = ? AND +scope = ? AND fingerprint = ? AND +time < ?"
+    return (
+        f"DELETE FROM outcomes WHERE decision_id IN (SELECT id FROM decisions WHERE {live})",  # noqa: S608
+        f"DELETE FROM decisions WHERE {live}",  # noqa: S608
+    )
 
 
 def _cache_batch(store: Store, when: str) -> int:

@@ -437,6 +437,54 @@ def test_deletion_runs_in_batches_of_at_most_500_rows(
     assert count(state_dir, "decisions") == 0
 
 
+def test_the_delete_statements_reach_decisions_by_primary_key_only(state_dir: Path) -> None:
+    _bulk(state_dir, 5, policy="p")
+    s = store_mod.open_store(state_dir, create=True)
+    assert s is not None
+    with s:
+        for sql in prune._batch_sql(3):
+            plan = " | ".join(
+                str(r[3]) for r in s.con.execute("EXPLAIN QUERY PLAN " + sql, _EXPLAIN_ARGS)
+            )
+            assert "decisions_by_policy" not in plan and "decisions_by_time" not in plan, plan
+        decisions_sql = prune._batch_sql(3)[-1]
+        plan = " | ".join(
+            str(r[3]) for r in s.con.execute("EXPLAIN QUERY PLAN " + decisions_sql, _EXPLAIN_ARGS)
+        )
+        assert "SEARCH decisions USING PRIMARY KEY" in plan, plan
+
+
+_EXPLAIN_ARGS = ("gd-a", "gd-b", "gd-c", "p", "*", FP, MID)
+
+
+def test_a_config_revert_between_two_groups_of_one_policy_is_seen(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = write_config(tmp_path, policy_config(tmp_path))
+    config_path = Path(path)
+    original_text = config_path.read_text(encoding="utf-8")
+    original = current_fp(path)
+    variant = policy_config(tmp_path, {"p": {"checks": [rule()], "input": {"ignore": ["x"]}}})
+    config_path.write_text(json.dumps(variant), encoding="utf-8")
+    other = "0" * len(original)  # sorts first, so its group is deleted first
+    put_decision(state_dir, did(1), when=MID, fingerprint=other)  # always stale
+    put_decision(state_dir, did(2), when=MID, fingerprint=original)  # stale until the revert
+    real_batch = prune._decision_batch
+
+    def batch_then_revert(*args: object, **kwargs: object) -> tuple[int, int]:
+        done = real_batch(*args, **kwargs)  # type: ignore[arg-type]
+        config_path.write_text(original_text, encoding="utf-8")
+        return done
+
+    monkeypatch.setattr(prune, "_decision_batch", batch_then_revert)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d")
+    assert code == 0 and doc["deleted"]["decisions"] == 1 and doc["kept_current"] == 1
+    assert ids_in(state_dir) == {did(2)}
+
+
 def test_the_batch_scan_never_runs_inside_a_write_transaction(
     capsys: pytest.CaptureFixture[str],
     state_dir: Path,
