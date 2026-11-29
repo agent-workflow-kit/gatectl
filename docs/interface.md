@@ -1,6 +1,6 @@
 # gatectl: interface
 
-Status: designed, 2026-11-10 (interface 0.1.0-design). This document is the single normative source for gatectl's rules. `design.md` records the decisions and the internal structure and links to the headings here instead of restating them; the README, the architecture and the schemas follow it. Machine-readable shapes are in `schemas/`.
+Status: implemented, pre-1.0 (0.x); designed 2026-11-10. The human live and macOS runs (#36, #37) are still pending, so the interface is not declared stable. This document is the single normative source for gatectl's rules. `design.md` records the decisions and the internal structure and links to the headings here instead of restating them; the README, the architecture and the schemas follow it. Machine-readable shapes are in `schemas/`.
 
 ## Concepts
 
