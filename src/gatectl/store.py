@@ -59,6 +59,7 @@ _SQLITE_BUSY = (5, 6, 15)  # SQLITE_BUSY, SQLITE_LOCKED, SQLITE_PROTOCOL (WAL lo
 _SQLITE_ERROR = 1
 _SQLITE_NOTADB = 26
 _BUSY_WAIT = 2.0  # total bound of the short retries of a busy-class read error
+_PEEK_QUIET = 0.05  # a file written in the last 50 ms may still be mid-write (mtime ticks ~4 ms)
 _SIDECARS = ("-wal", "-shm", "-journal")
 
 # Seam the tests replace (the module ``os`` itself is never patched).
@@ -419,6 +420,17 @@ def _signature(path: Path) -> tuple[int, int, int] | None:
     return (info.st_ino, info.st_size, info.st_mtime_ns)
 
 
+def _unsettled(path: Path) -> bool:
+    """True while ``path`` was written within ``_PEEK_QUIET``: a rewrite finishing in the same
+    clock tick leaves the signature unchanged. An mtime in the future (a skewed clock) counts
+    as settled."""
+    try:
+        age = time.time_ns() - os.lstat(path).st_mtime_ns
+    except OSError:
+        return False
+    return 0 <= age < _PEEK_QUIET * 1e9
+
+
 def _peek_once(path: Path) -> int | None | bool:
     wal = path.with_name(path.name + "-wal")
     try:
@@ -443,8 +455,9 @@ def _peek(path: Path) -> int | None | bool:
     An unlocked read can also see a file while another process is writing it (a first creator
     switching to WAL, a closing process checkpointing into it): a half-written header or page
     reads as "not a database" or "malformed". So an error is final only when the file did not
-    change while it was read; otherwise it is read again (bounded by ``_BUSY_WAIT``). A file
-    that is really foreign or damaged fails the same way each time and is refused at once."""
+    change while it was read and its mtime is older than ``_PEEK_QUIET``; otherwise it is read
+    again (bounded by ``_BUSY_WAIT``). A file that is really foreign or damaged and has been
+    quiet fails the same way each time and is refused at once."""
     deadline = time.monotonic() + _BUSY_WAIT
     attempt = 0
     while True:
@@ -456,7 +469,9 @@ def _peek(path: Path) -> int | None | bool:
                 raise _translate(exc) from None
             error = exc
         _peek_settle()
-        if _signature(path) == before or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
+            break
+        if _signature(path) == before and not _unsettled(path):
             break
         attempt += 1
         time.sleep(min(0.005 * attempt, 0.05))
