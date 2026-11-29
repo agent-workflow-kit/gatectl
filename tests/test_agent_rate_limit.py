@@ -193,6 +193,9 @@ def _racer(directory: str, index: int, limit: int, start_at: float, out: Any) ->
             verdict = "limited"
             break
         except store.StoreBusyError:
+            if time.monotonic() > deadline:
+                verdict = "busy_timeout"
+                break
             time.sleep(0.01)  # load: retry as wait_for_slot does
             continue
         if got is not None:
@@ -227,6 +230,7 @@ def test_processes_racing_for_the_last_run_start_exactly_the_cap(sdir: Path) -> 
                 p.terminate()  # exactly the Process objects this test started
             p.join(10)
     verdicts = sorted(v for _, v in results)
+    assert "busy_timeout" not in verdicts, f"store stayed busy for a racer: {results}"
     assert verdicts == ["limited"] * (racers - limit) + ["started"] * limit
     check = store.open_store(sdir, create=False)
     assert check is not None
