@@ -204,6 +204,8 @@ def _reload_body(view: View, source: Source) -> None:
 
 def _stdin_is_dead() -> bool:
     """Whether the terminal is gone: the other end closed (hang-up or error on stdin)."""
+    # POLLNVAL is left out on purpose: polling a tty is unreliable on macOS, so only a reported
+    # hang-up or error counts (observed on Linux). The SIGHUP/SIGTERM/SIGINT paths work everywhere.
     try:
         poller = select.poll()
         poller.register(0, select.POLLIN)

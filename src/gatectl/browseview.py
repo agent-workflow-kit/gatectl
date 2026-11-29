@@ -84,6 +84,9 @@ def cells(text: str) -> int:
     return sum(_cell(ch) for ch in text)
 
 
+# The width table is best-effort: unicodedata widths plus the few ranges below where glibc wcwidth
+# and ncurses disagree. Other terminals or libcs may differ; a mismatch only affects wrapping and
+# alignment, never safety (control characters are always replaced, the last cell is never written).
 # Printable characters whose width in ncurses/libc ``wcwidth`` differs from what the Unicode
 # tables give: the screen must count what the terminal counts, or wrapping drifts.
 _WIDE_EXCEPTIONS = (
