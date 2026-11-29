@@ -154,7 +154,9 @@ def _read_owner(dir_fd: int) -> dict[str, Any] | None:
     except FileNotFoundError:
         return None
     except OSError as e:
-        if e.errno == errno.ELOOP:  # a link in the owner's place (O_NOFOLLOW): not an owner
+        if e.errno in (errno.ELOOP, errno.ENXIO):
+            # a link (O_NOFOLLOW) or an unopenable special file (a socket) in the owner's place:
+            # not a conforming owner
             return None
         raise _OwnerUnreadable from e
     try:

@@ -412,7 +412,7 @@ def test_an_entry_swapped_after_it_was_judged_is_not_removed(
 
     def swap(*args: Any, **kwargs: Any) -> None:
         d.rename(state / "tmp" / "aside")
-        new = make(state, DEAD, live_owner())
+        new = make(state, DEAD, dead_owner())  # dead too: only the identity check can refuse it
         (new / "canary").write_text("keep")
         real(*args, **kwargs)
 
@@ -420,7 +420,41 @@ def test_an_entry_swapped_after_it_was_judged_is_not_removed(
     result = sweep(state)
     assert result.removed == 0
     assert (state / "tmp" / DEAD / "canary").read_text() == "keep"
-    assert [r.code for r in result.refusals] == ["tmp_refused"]
+    [refusal] = result.refusals
+    assert refusal.code == "tmp_refused"
+    assert "changed since it was judged" in refusal.reason
+
+
+def test_remove_tree_at_refuses_a_directory_that_is_not_the_one_expected(state: Path) -> None:
+    d = make(state, DEAD, dead_owner())
+    (d / "canary").write_text("keep")
+    fd = os.open(state / "tmp", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(tmptree.UnsafeTree, match="changed since it was judged"):
+            tmptree.remove_tree_at(fd, DEAD, DEAD, expect=(0, 0))
+    finally:
+        os.close(fd)
+    assert (d / "canary").read_text() == "keep"
+
+
+def test_a_socket_as_owner_is_no_owner_and_the_directory_is_judged_dead(state: Path) -> None:
+    import socket
+
+    d = make(state, DEAD)
+    sock = socket.socket(socket.AF_UNIX)
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        sock.bind(f"/proc/self/fd/{dfd}/owner")  # a short path: the real one is too long to bind
+        assert sweep(state).removed == 0  # young
+        assert tmpsweep.decision_status(state, DEAD, now=time.time() + 601) == "dead"
+        assert sweep(state, dry_run=True, late=601).removed == 1  # judged dead, not UNKNOWN
+        # A real run then refuses to delete the socket itself (as for a FIFO): refused, not stuck.
+        [refusal] = sweep(state, late=601).refusals
+        assert "unexpected file type" in refusal.reason
+    finally:
+        sock.close()
+        os.close(dfd)
+    assert names(state) == [DEAD]
 
 
 def test_an_owner_that_became_live_after_it_was_judged_keeps_the_directory(

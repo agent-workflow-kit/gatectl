@@ -559,10 +559,14 @@ def test_the_session_sweep_stops_at_its_time_budget_with_a_warning(
     monkeypatch: pytest.MonkeyPatch,
     tracker: Tracker,
 ) -> None:
-    ticks = iter([0.0, 0.0])  # the start of the sweep, then the first session
-    env = reconcile_mod.Env(gateway=tracker.gateway(), monotonic=lambda: next(ticks, 10_000.0))
-    monkeypatch.setattr(reconcile_mod, "default_env", lambda: env)
     fake = Fake(tmp_path)
+
+    def clock() -> float:
+        # 0 until the first forget, then past the budget; extra reads change nothing
+        return 10_000.0 if any(v[0] == "forget" for v in verbs(fake)) else 0.0
+
+    env = reconcile_mod.Env(gateway=tracker.gateway(), monotonic=clock)
+    monkeypatch.setattr(reconcile_mod, "default_env", lambda: env)
     for decision in (D1, D2, D3):
         start(fake, state_dir, decision)
     code, doc, _ = reconcile(tmp_path, capsys, config=cfg(fake))

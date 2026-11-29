@@ -30,7 +30,7 @@
     "tmp_removed": {
       "type": "integer",
       "minimum": 0,
-      "description": "tmp directories removed whose owner was dead. In a dry run, those a real run would attempt: an upper bound, since a real run refuses an entry it finds unsafe."
+      "description": "tmp directories removed whose owner was dead. In a dry run, those a real run would attempt: an upper bound, since a real run refuses an entry it finds unsafe, except that a directory that cannot be read (mode 000) is not counted, as a dry run does not repair it."
     },
     "cache_expired": {
       "type": "integer",
