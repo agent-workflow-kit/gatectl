@@ -22,8 +22,8 @@ import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from functools import partial
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 from gatectl import audit, ids, maintenance
@@ -313,7 +313,9 @@ def _audit(
     store.transact(lambda: store.append_audit(record))
 
 
-def _finish(dry: bool, age: timedelta | None, already: bool, counts: _Counts, plan: _Plan) -> Result:
+def _finish(
+    dry: bool, age: timedelta | None, already: bool, counts: _Counts, plan: _Plan
+) -> Result:
     payload: dict[str, Any] = {
         "dry_run": dry,
         "already_running": already,

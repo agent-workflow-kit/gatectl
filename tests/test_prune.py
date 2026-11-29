@@ -65,7 +65,9 @@ def test_the_golden_output_is_printed_byte_for_byte(
         put_decision(state_dir, did(n), when=OLD, fingerprint=good)
     put_cache(state_dir, "gone", None, expires_at=PAST)
     put_cache(state_dir, "live", None, expires_at=FUTURE)
-    code, out, _ = run(capsys, ["prune", "--json", "--config", cfg, "--older-than", "90d", "--dry-run"])
+    code, out, _ = run(
+        capsys, ["prune", "--json", "--config", cfg, "--older-than", "90d", "--dry-run"]
+    )
     assert code == 0
     golden.assert_output("prune", out)
 
@@ -374,7 +376,6 @@ def test_sixteen_concurrent_recorders_never_wait_longer_than_record_reserve(
     assert max(waits) <= reserve
 
 
-
 # --- hostile input ---------------------------------------------------------------------------
 
 
@@ -435,9 +436,7 @@ def test_an_invalid_shared_config_key_exits_2(
     assert code == 2
 
 
-@pytest.mark.parametrize(
-    "name", [f"{CANARY}\x1b]0;x\x07‮\x00\n" + "y" * 500, "a b", "é" * 100, ""]
-)
+@pytest.mark.parametrize("name", [f"{CANARY}\x1b]0;x\x07‮\x00\n" + "y" * 500, "a b", "é" * 100, ""])
 def test_a_bad_me_name_never_reaches_the_audit_line_or_the_output(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

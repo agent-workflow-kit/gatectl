@@ -46,7 +46,9 @@ def write_config(tmp_path: Path, data: dict[str, Any]) -> str:
 
 
 def current_fp(config_path: str, policy: str = "p", scope: str = "*") -> str:
-    return fingerprint_mod.fingerprint_for(load_config(config_path), policy, Scope(scope, False, ()))
+    return fingerprint_mod.fingerprint_for(
+        load_config(config_path), policy, Scope(scope, False, ())
+    )
 
 
 def prune_run(
