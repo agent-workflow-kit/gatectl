@@ -64,6 +64,10 @@ _SIDECARS = ("-wal", "-shm", "-journal")
 # Seam the tests replace (the module ``os`` itself is never patched).
 _geteuid = os.geteuid
 
+
+def _peek_settle() -> None:
+    """Runs after an unlocked peek failed, before the file is looked at again (a seam for tests)."""
+
 # Each migration is a version and the statements that bring the schema to it. They are additive
 # only (tests/test_store.py lints this): new tables, new indexes, new columns, new meta rows.
 # Never drop, rename, rewrite or delete anything: an older database must keep every row.
@@ -404,30 +408,60 @@ def _read_version(con: sqlite3.Connection) -> int | None | bool:
     return number
 
 
-def _peek(path: Path) -> int | None | bool:
-    """Read the version without any chance of writing: ``immutable`` opens take no lock and
-    create no sidecar. With frames in the WAL the committed rows may live only there, so then a
-    read-only open (which never checkpoints) is used. The version is verified again on the
-    working connection, so a stale answer here only decides whether to open at all."""
+def _signature(path: Path) -> tuple[int, int, int] | None:
+    """(inode, size, mtime) of ``path``: it differs between two looks when a writer touched the
+    file in between."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _peek_once(path: Path) -> int | None | bool:
     wal = path.with_name(path.name + "-wal")
     try:
         live = os.lstat(wal).st_size > 32
     except OSError:
         live = False
     query = "mode=ro" if live else "immutable=1"
-    try:
-        con = sqlite3.connect(_uri(path, query), uri=True, timeout=0)
-    except sqlite3.Error as exc:
-        raise _translate(exc) from None
+    con = sqlite3.connect(_uri(path, query), uri=True, timeout=0)
     try:
         con.execute("PRAGMA trusted_schema=OFF")
         return _read_version(con)
-    except sqlite3.Error as exc:
-        if is_not_a_database(exc):
-            return False  # "not a database" (bad header): no schema_version row
-        raise _translate(exc) from None
     finally:
         con.close()
+
+
+def _peek(path: Path) -> int | None | bool:
+    """Read the version without any chance of writing: ``immutable`` opens take no lock and
+    create no sidecar. With frames in the WAL the committed rows may live only there, so then a
+    read-only open (which never checkpoints) is used. The version is verified again on the
+    working connection, so a stale answer here only decides whether to open at all.
+
+    An unlocked read can also see a file while another process is writing it (a first creator
+    switching to WAL, a closing process checkpointing into it): a half-written header or page
+    reads as "not a database" or "malformed". So an error is final only when the file did not
+    change while it was read; otherwise it is read again (bounded by ``_BUSY_WAIT``). A file
+    that is really foreign or damaged fails the same way each time and is refused at once."""
+    deadline = time.monotonic() + _BUSY_WAIT
+    attempt = 0
+    while True:
+        before = _signature(path)
+        try:
+            return _peek_once(path)
+        except sqlite3.Error as exc:
+            if _is_busy(exc):
+                raise _translate(exc) from None
+            error = exc
+        _peek_settle()
+        if _signature(path) == before or time.monotonic() >= deadline:
+            break
+        attempt += 1
+        time.sleep(min(0.005 * attempt, 0.05))
+    if is_not_a_database(error):
+        return False  # "not a database" (bad header): no schema_version row
+    raise _translate(error) from None
 
 
 # --- the store ------------------------------
