@@ -21,6 +21,7 @@ from gatectl import (
     export,
     outcomecmd,
     policies,
+    prune,
     reconcile,
     setcmd,
     statscmd,
@@ -128,14 +129,14 @@ SPECS: tuple[CommandSpec, ...] = (
 )
 
 # Command name -> handler. A command with no entry fails with "command not implemented".
-# TODO(#33, #34): each implementing issue registers its
-# handler here, one line per command.
+# TODO(#34): the implementing issue registers its handler here, one line per command.
 HANDLERS: dict[str, Handler] = {
     "check": engine.handle,
     "decisions": decisions.handle_decisions,
     "export": export.handle,
     "outcome": outcomecmd.handle,
     "policies": policies.handle,
+    "prune": prune.handle,
     "reconcile": reconcile.handle,
     "set": setcmd.handle,
     "show": decisions.handle_show,

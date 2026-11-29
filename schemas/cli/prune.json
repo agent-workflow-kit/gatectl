@@ -57,7 +57,7 @@
         "$ref": "../defs.json#/$defs/policy_name"
       },
       "uniqueItems": true,
-      "description": "Policies skipped because their fingerprint computation hit the unreadable marker."
+      "description": "Policies skipped because their fingerprint could not be trusted: a hashed file hit the unreadable marker, or the policy's definition or a repo override of it is invalid (checked at plan time and again before its rows are deleted)."
     }
   },
   "additionalProperties": false,

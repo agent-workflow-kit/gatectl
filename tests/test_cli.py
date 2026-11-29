@@ -589,7 +589,11 @@ def _run_gatectl(argv: list[str], *, stdout: Any, stderr: Any = subprocess.PIPE,
 
 
 # (argv, intended exit code): not implemented -> 1, usage -> 2
-_STREAM_CASES = [(["prune", "--json"], 1), (["check", "p", "--js"], 2), (["prune"], 1)]
+_STREAM_CASES = [
+    (["cron", "install", "--json"], 1),
+    (["check", "p", "--js"], 2),
+    (["cron", "install"], 1),
+]
 
 
 @pytest.mark.parametrize(("argv", "code"), _STREAM_CASES)

@@ -28,8 +28,7 @@ COMMAND_OF = {
     # test_the_stored_view_is_golden (a populated ``records`` item, #29).
     # validate is real (#10): see test_validate_prints_its_golden_files_byte_for_byte
     # reconcile is real (#32): see tests/test_reconcile_sessions.py::test_the_golden_output_...
-    # todo(#33): replace the stub with the real prune output
-    "prune": "prune",
+    # prune is real (#33): see tests/test_prune.py::test_the_golden_output_is_printed_byte_for_byte
     # todo(#34): replace the stub with the real cron output
     "cron": "cron",
 }
