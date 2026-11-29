@@ -67,9 +67,7 @@ def test_the_guard_is_installed_on_every_test() -> None:
 
 def test_the_fake_refuses_without_its_state_variable() -> None:
     env = {k: v for k, v in os.environ.items() if k != crontab_guard.STATE_VAR}
-    done = subprocess.run(
-        [str(FAKE), "-l"], env=env, capture_output=True, timeout=30, check=False
-    )  # noqa: S603
+    done = subprocess.run([str(FAKE), "-l"], env=env, capture_output=True, timeout=30, check=False)  # noqa: S603
     assert done.returncode == 97
     assert b"REFUSED" in done.stderr
 

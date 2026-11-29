@@ -126,8 +126,8 @@ STRICT = [
 def test_every_strict_command_loads_with_a_bad_me_name(
     tmp_path: Path, command: str, args: argparse.Namespace, name: str
 ) -> None:
-    # check, reconcile, prune and cron are not implemented yet: what they will call at load is
-    # load_for_command, which must not raise for any me.name string.
+    # what every strict command calls at load is load_for_command, which must not raise for any
+    # me.name string (the commands' own end-to-end tests: test_cron_process.py for cron).
     path = config_file(tmp_path, {"me": {"name": name}, "policies": {"p": {"checks": [rule()]}}})
     loaded = load_for_command(command, args, path, environ={})
     assert loaded.shared.me.name == name
