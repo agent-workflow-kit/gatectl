@@ -96,6 +96,7 @@ class Trap:
 
 
 _holder: contextlib.ExitStack | None = None
+_held: list[Trap] = []
 
 
 @contextlib.contextmanager
@@ -104,15 +105,25 @@ def holding() -> Iterator[None]:
     global _holder  # noqa: PLW0603 - one process-wide holder, set by the entry point
     stack = contextlib.ExitStack()
     previous, _holder = _holder, stack
+    saved, _held[:] = list(_held), []
     try:
         yield
     finally:
         _holder = previous
+        _held[:] = saved
         stack.close()
+
+
+def pending() -> bool:
+    """Whether a handled signal already reached a trap that ``install`` handed to the holder."""
+    return any(trap.is_set() for trap in _held)
 
 
 def install(local: contextlib.ExitStack) -> Trap:
     """Install a ``Trap``; it ends with the enclosing ``holding()`` block when there is one, else
     with ``local`` (a caller that is not ``cli.main``)."""
     stack = _holder if _holder is not None else local
-    return stack.enter_context(Trap())
+    trap = stack.enter_context(Trap())
+    if _holder is not None:
+        _held.append(trap)
+    return trap

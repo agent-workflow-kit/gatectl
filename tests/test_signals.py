@@ -6,6 +6,7 @@ child writes (never a timer), and signals only the exact pid it started.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -686,3 +687,60 @@ def test_a_probe_that_clears_its_marker_does_not_flag_it(
     run(capsys, ["validate", "--probe", "--config", cfg, "--json"])
     [event] = log_lines(sdir)
     assert event["data"] == {"signal": "SIGTERM", "command": "validate --probe"}
+
+
+def test_a_signal_pending_on_the_holder_stops_the_awaited_hooks_but_not_the_detached_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outside_handlers: None
+) -> None:
+    from gatectl import posthooks  # noqa: PLC0415
+    from gatectl.config_models import HookEntry  # noqa: PLC0415
+
+    isolate(monkeypatch, tmp_path)
+    ran = tmp_path / "awaited-ran"
+    started: list[Any] = []
+
+    def entry(cmd: str, async_: bool) -> HookEntry:
+        return HookEntry.model_validate({"cmd": cmd, "timeout": "10s", "async": async_})
+
+    planned = posthooks.state_change_event(
+        [entry("true", True), entry(f"touch {ran}", False)],
+        policy="p",
+        scope="*",
+        state="shadow",
+        previous_state="off",
+        cause="set",
+        actor="human:x",
+        decision_id=None,
+    )
+    monkeypatch.setattr(
+        posthooks.hooks,
+        "start_detached",
+        lambda *a, **k: started.append(a[1]),  # noqa: ARG005
+    )
+    action = posthooks.fire([planned])
+    assert action is not None
+    with signals.holding(), contextlib.ExitStack() as local:
+        signals.install(local)
+        _fire(signal.SIGTERM)  # arrives after the held trap is installed, before after_detach
+        action()
+    assert len(started) == 1  # the detached supervisor is still started
+    assert not ran.exists()  # the awaited hook never ran
+
+
+def test_a_probe_stopped_on_a_tty_writes_only_the_terminated_line_on_stderr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gatectl import probe  # noqa: PLC0415
+
+    isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_stderr_is_tty", lambda: True)
+    fake = Fake(tmp_path)
+    cfg = config_file(tmp_path, config(fake, checks=[agent_check(timeout="30s")]))
+
+    def attempt(*_a: Any, **_k: Any) -> Any:
+        _fire(signal.SIGTERM)
+        return probe.ProbeResult(None, None, None, False, "x")
+
+    monkeypatch.setattr(probe, "_attempt", attempt)
+    code, out, err = run(capsys, ["validate", "--probe", "--config", cfg, "--json"])
+    assert (code, out, err) == (128 + signal.SIGTERM, "", "gatectl: terminated by SIGTERM\n")

@@ -174,7 +174,11 @@ def _await(
     gw: Gateway, events: Sequence[hooks.HookEvent], state: Path, environ: Mapping[str, str]
 ) -> None:
     """Run the awaited hooks; a handled signal kills the running hook's group (``cancel``) and
-    skips the rest. The command's own answer is already printed and its exit code stands."""
+    skips the rest. A signal that reached the held trap before this point (after the decision,
+    before the hooks) starts none of them. The command's own answer is already printed and its
+    exit code stands."""
+    if signals.pending():
+        return
     with signals.Trap() as trap:
         for ev in events:
             if trap.is_set():
