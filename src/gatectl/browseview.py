@@ -17,7 +17,7 @@ from gatectl.sanitize import sanitize
 
 LINE_CAP = 2000
 MIN_HEIGHT = 4
-MIN_COLS = 20
+MIN_COLS = 19  # usable columns (width - 1): a 20-column terminal draws, 19 is too small
 ELLIPSIS = "…"
 
 HELP_LINES = (
@@ -58,10 +58,14 @@ class View:
     body: list[str] = field(default_factory=list)
     body_top: int = 0
     status: str = ""
+    detail_id: str | None = None  # the decision the detail screen shows (reload re-reads it)
+    back_mode: str = "list"  # the screen help returns to
+    saved_top: int = 0  # the scroll position of that screen
     cols: int = 80  # the width of the last render (the wrapping of a body depends on it)
 
-    def open_detail(self, lines: list[str]) -> None:
+    def open_detail(self, lines: list[str], decision_id: str | None = None) -> None:
         self.mode, self.body, self.body_top = "detail", list(lines), 0
+        self.detail_id = decision_id
 
     def open_stats(self, lines: list[str]) -> None:
         self.mode, self.body, self.body_top = "stats", list(lines), 0
@@ -80,7 +84,19 @@ def cells(text: str) -> int:
     return sum(_cell(ch) for ch in text)
 
 
+# Printable characters whose width in ncurses/libc ``wcwidth`` differs from what the Unicode
+# tables give: the screen must count what the terminal counts, or wrapping drifts.
+_WIDE_EXCEPTIONS = (
+    (0x302E, 0x302F),  # Hangul tone marks: combining in Unicode, two cells in libc
+    (0x3248, 0x324F),  # circled number on black square: ambiguous in Unicode, two cells in libc
+    (0x4DC0, 0x4DFF),  # hexagram symbols: neutral in Unicode, two cells in libc
+)
+
+
 def _cell(ch: str) -> int:
+    code = ord(ch)
+    if any(lo <= code <= hi for lo, hi in _WIDE_EXCEPTIONS):
+        return 2
     if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
@@ -165,10 +181,11 @@ def press(view: View, key: str, height: int) -> str | None:
     if key == "quit":
         return "quit"
     if view.mode == "help":
-        view.mode = "list"
+        view.mode = view.back_mode
+        view.body_top = view.saved_top
         return None
     if key == "help":
-        view.mode = "help"
+        view.back_mode, view.saved_top, view.mode = view.mode, view.body_top, "help"
         view.body_top = 0
         return None
     if key == "reload":

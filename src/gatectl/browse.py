@@ -4,8 +4,10 @@ interface.md, TUI. The data comes from the same functions as ``decisions``, ``sh
 (``history.list_decisions``, ``history.load``, ``statscmd.build_records``) with the same
 filters, and is rendered with the same line functions, so the three commands and the screen
 cannot disagree.
-Every read opens ``state.db`` read-only (``open_store(create=False)``) and closes it again: nothing
-is created, migrated or written, and nothing is held open while the user reads.
+Every read opens ``state.db`` read-only (``open_store(create=False)``) and closes it again: it never
+creates, migrates or writes ``state.db``, ``audit.jsonl`` or ``log.jsonl``, and nothing is held
+open while the user reads. (SQLite may create or touch the ``-wal`` and ``-shm`` sidecars of an
+existing database, and the store's vetting may tighten the mode of the state directory.)
 
 The screen logic lives in ``browseview`` (pure functions); this module loads data (``Source``),
 maps keys, and runs the curses loop. The terminal is restored on every exit path
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import select
 import sys
 from dataclasses import dataclass
 from typing import Any
@@ -174,16 +177,40 @@ def dispatch(view: View, source: Source, key: str, height: int) -> bool:
         if action == "detail":
             decision_id = browseview.selected_id(view)
             if decision_id is not None:
-                view.open_detail(source.detail(decision_id))
+                view.open_detail(source.detail(decision_id), decision_id)
         elif action == "stats":
             view.open_stats(source.stats())
         elif action == "reload":
             rows, truncated = source.rows()
             view.reload(rows, truncated)
+            _reload_body(view, source)
             view.status = "reloaded"
     except Exception as exc:  # the envelope hides the text of anything that is not ours
         view.status = _status(exc)
     return True
+
+
+def _reload_body(view: View, source: Source) -> None:
+    """Re-read the open detail or stats screen (the scroll position stays)."""
+    top = view.body_top
+    if view.mode == "detail" and view.detail_id is not None:
+        view.open_detail(source.detail(view.detail_id), view.detail_id)
+    elif view.mode == "stats":
+        view.open_stats(source.stats())
+    else:
+        return
+    view.body_top = top
+
+
+def _stdin_is_dead() -> bool:
+    """Whether the terminal is gone: the other end closed (hang-up or error on stdin)."""
+    try:
+        poller = select.poll()
+        poller.register(0, select.POLLIN)
+        events = poller.poll(0)
+    except (AttributeError, OSError, ValueError):
+        return False
+    return any(flags & (select.POLLHUP | select.POLLERR) for _, flags in events)
 
 
 def _draw(screen: Any, view: View) -> None:
@@ -215,6 +242,8 @@ def run_loop(screen: Any, view: View, source: Source, trap: signals.Trap) -> Non
         ch = screen.getch()
         trap.checkpoint()
         if ch == -1:
+            if _stdin_is_dead():  # a closed terminal that sent no SIGHUP: leave like q
+                return
             continue
         dirty = True
         if ch == curses.KEY_RESIZE:
@@ -244,6 +273,10 @@ def handle(ctx: Context) -> Result:
         try:
             curses.wrapper(lambda screen: run_loop(screen, view, source, trap))
         except curses.error:
+            if trap.is_set():  # the terminal failed while a signal was being handled
+                raise trap.terminated() from None
+            if _stdin_is_dead():  # restoring a closed terminal fails: it is gone, not broken
+                return Result()
             raise InternalError("cannot use the terminal") from None
     return Result()
 

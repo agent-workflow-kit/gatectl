@@ -1,10 +1,15 @@
-"""One real-terminal smoke test of ``gatectl browse``: it draws, quits on q, and refuses a pipe."""
+"""Real-terminal tests of ``gatectl browse``: it draws, quits on q, refuses a pipe, ends with
+128 plus the signal after restoring the terminal, and ends when the terminal disappears.
+
+Every wait is gated on output (the first decision id on screen), never a sleep, and is bounded.
+The child runs with a scratch HOME and ``TERM=xterm``; only its exact pid is signalled."""
 
 from __future__ import annotations
 
 import os
 import pty
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -35,9 +40,30 @@ def _read_until(fd: int, needle: bytes, seconds: float) -> bytes:
     return data
 
 
-def test_browse_draws_quits_on_q_and_refuses_a_pipe(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tracker: Tracker
-) -> None:
+RMCUP = b"\x1b[?1049l"  # the terminal is restored
+WAIT = 60.0
+
+
+def _drain(fd: int, proc: subprocess.Popen[bytes], seconds: float) -> bytes:
+    """Everything the child wrote until it exited and the master reached EOF (bounded)."""
+    data = b""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:  # EIO: the slave side is closed everywhere
+                break
+            if not chunk:
+                break
+            data += chunk
+        elif proc.poll() is not None:
+            break
+    return data
+
+
+def _setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[list[str], dict[str, str]]:
     state = isolate(monkeypatch, tmp_path)
     put_decision(state, did(1), when=ts(1), policy="p", object_id="PR-4242")
     config = config_file(tmp_path, {"policies": {"p": {"checks": [rule()]}}})
@@ -52,7 +78,56 @@ def test_browse_draws_quits_on_q_and_refuses_a_pipe(
         "LINES": "24",
         "COLUMNS": "80",
     }
-    argv = [sys.executable, "-m", "gatectl", "browse", "--config", config]
+    return [sys.executable, "-m", "gatectl", "browse", "--config", config], env
+
+
+def _start(
+    argv: list[str], env: dict[str, str], tracker: Tracker
+) -> tuple[subprocess.Popen[bytes], int, bytes]:
+    """Start browse on a new pty and wait until the first decision is on screen."""
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(  # noqa: S603
+            argv, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
+        )
+    finally:
+        os.close(slave)
+    tracker.track_child(proc.pid)
+    shown = _read_until(master, did(1).encode(), WAIT)
+    assert did(1).encode() in shown
+    return proc, master, shown
+
+
+@pytest.mark.parametrize(
+    ("sig", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)]
+)
+def test_a_signal_restores_the_terminal_and_exits_128_plus_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tracker: Tracker, sig: int, code: int
+) -> None:
+    argv, env = _setup(monkeypatch, tmp_path)
+    proc, master, shown = _start(argv, env, tracker)
+    try:
+        os.kill(proc.pid, sig)
+        rest = _drain(master, proc, WAIT)
+        assert proc.wait(timeout=WAIT) == code
+        assert RMCUP in shown + rest
+    finally:
+        os.close(master)
+
+
+def test_a_terminal_that_disappears_without_a_signal_ends_browse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tracker: Tracker
+) -> None:
+    argv, env = _setup(monkeypatch, tmp_path)
+    proc, master, _ = _start(argv, env, tracker)
+    os.close(master)  # no SIGHUP: the child has another controlling terminal or none
+    assert proc.wait(timeout=WAIT) == 0
+
+
+def test_browse_draws_quits_on_q_and_refuses_a_pipe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tracker: Tracker
+) -> None:
+    argv, env = _setup(monkeypatch, tmp_path)
 
     # not a terminal: exit 2 and the fixed line, nothing on stdout
     piped = subprocess.run(  # noqa: S603

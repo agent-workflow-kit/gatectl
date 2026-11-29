@@ -6,6 +6,7 @@ import argparse
 import curses
 import os
 import signal
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +149,21 @@ def test_without_a_tty_browse_exits_2_with_fixed_text(
     assert "SECRET" not in captured.err
 
 
+@pytest.mark.parametrize(
+    "extra", [["--repo", "SECRET x"], ["--outcome", "SECRET"], ["--decision", "SECRET"]]
+)
+def test_a_global_flag_error_comes_before_the_terminal_check_and_echoes_nothing(
+    capsys: pytest.CaptureFixture[str], config: str, extra: list[str]
+) -> None:
+    code = main(["browse", "--config", config, *extra])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert captured.err.startswith("gatectl: usage: ")
+    assert browse.NEED_TTY not in captured.err
+    assert "SECRET" not in captured.err
+
+
 def test_stdout_alone_being_a_tty_is_not_enough(
     capsys: pytest.CaptureFixture[str], config: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -167,6 +183,87 @@ def test_stdin_alone_being_a_tty_is_not_enough(
 def test_browse_has_no_json_form(capsys: pytest.CaptureFixture[str], config: str) -> None:
     assert main(["browse", "--config", config, "--json"]) == 2
     assert capsys.readouterr().out.count("\n") == 1  # the error envelope only
+
+
+# --- handle(): the initial load and the terminal errors, with curses stubbed -------------------
+
+
+@pytest.fixture
+def tty(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Both streams look like a TTY; ``curses.wrapper`` is a stub that records the call."""
+    calls: list[Any] = []
+    monkeypatch.setattr("gatectl.cli._stdin_is_tty", lambda: True)
+    monkeypatch.setattr(browse, "_stdout_is_tty", lambda: True)
+    monkeypatch.setattr(curses, "wrapper", lambda fn: calls.append(fn))
+    return calls
+
+
+def test_a_bad_config_exits_2_before_curses(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, tty: list[Any]
+) -> None:
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("policies: [unclosed\n")
+    assert main(["browse", "--config", str(bad)]) == 2
+    assert tty == []
+    assert capsys.readouterr().out == ""
+
+
+def test_a_missing_state_db_with_history_exits_1_before_curses(
+    capsys: pytest.CaptureFixture[str], config: str, state_dir: Path, tty: list[Any]
+) -> None:
+    state_dir.mkdir(parents=True, mode=0o700)
+    (state_dir / "audit.jsonl").write_text('{"ts":"2026-11-24T12:00:00.000000Z"}\n')
+    assert main(["browse", "--config", config]) == 1
+    assert tty == []
+    assert capsys.readouterr().err.startswith("gatectl: internal: state.db is missing")
+
+
+def test_a_tampered_row_exits_1_before_curses(
+    capsys: pytest.CaptureFixture[str], config: str, state_dir: Path, tty: list[Any]
+) -> None:
+    put_decision(state_dir, did(1), policy="p", raw={"declared_json": "{}\x00x"})
+    assert main(["browse", "--config", config]) == 1
+    assert tty == []
+    assert "\x00" not in capsys.readouterr().err
+
+
+def test_a_good_start_reaches_curses_wrapper(config: str, state_dir: Path, tty: list[Any]) -> None:
+    seed(state_dir)
+    assert main(["browse", "--config", config]) == 0
+    assert len(tty) == 1
+
+
+def test_a_terminal_error_without_a_signal_is_internal_exit_1(
+    capsys: pytest.CaptureFixture[str], config: str, tty: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(fn: Any) -> None:
+        raise curses.error("setupterm: could not find terminal")
+
+    monkeypatch.setattr(curses, "wrapper", fail)
+    assert main(["browse", "--config", config]) == 1
+    assert capsys.readouterr().err == "gatectl: internal: cannot use the terminal\n"
+
+
+def test_a_terminal_error_on_a_closed_terminal_is_a_clean_exit(
+    config: str, tty: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(fn: Any) -> None:
+        raise curses.error("endwin() returned ERR")
+
+    monkeypatch.setattr(curses, "wrapper", fail)
+    monkeypatch.setattr(browse, "_stdin_is_dead", lambda: True)
+    assert main(["browse", "--config", config]) == 0
+
+
+def test_a_terminal_error_during_a_signal_exits_128_plus_the_signal(
+    config: str, tty: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(fn: Any) -> None:
+        signal.raise_signal(signal.SIGTERM)  # the trap is installed: this only sets its flag
+        raise curses.error("endwin() returned ERR")
+
+    monkeypatch.setattr(curses, "wrapper", fail)
+    assert main(["browse", "--config", config]) == 128 + signal.SIGTERM
 
 
 # --- the loop, against a fake screen ----------------------------------------------------------
@@ -319,15 +416,121 @@ def test_a_signal_ends_the_loop_with_terminated(config: str, state_dir: Path) ->
     assert exc.value.exit_code == 128 + signal.SIGTERM
 
 
-def test_key_mapping_covers_the_documented_keys() -> None:
-    assert browse.key_of(ord("q")) == "quit"
-    assert browse.key_of(curses.KEY_DOWN) == "down"
-    assert browse.key_of(ord("j")) == "down"
-    assert browse.key_of(10) == "enter"
-    assert browse.key_of(27) == "back"
-    assert browse.key_of(ord("s")) == "stats"
-    assert browse.key_of(ord("?")) == "help"
-    assert browse.key_of(ord("z")) is None
+KEY_TABLE: list[tuple[Any, str]] = [
+    (curses.KEY_DOWN, "down"),
+    (curses.KEY_UP, "up"),
+    (curses.KEY_NPAGE, "pgdn"),
+    (curses.KEY_PPAGE, "pgup"),
+    (curses.KEY_HOME, "home"),
+    (curses.KEY_END, "end"),
+    (curses.KEY_ENTER, "enter"),
+    (curses.KEY_RIGHT, "enter"),
+    (curses.KEY_LEFT, "back"),
+    (curses.KEY_BACKSPACE, "back"),
+    ("j", "down"),
+    ("k", "up"),
+    (" ", "pgdn"),
+    ("\x06", "pgdn"),
+    ("\x02", "pgup"),
+    ("g", "home"),
+    ("G", "end"),
+    ("\n", "enter"),
+    ("\r", "enter"),
+    ("l", "enter"),
+    ("h", "back"),
+    ("\x7f", "back"),
+    ("\x08", "back"),
+    ("\x1b", "back"),
+    ("s", "stats"),
+    ("r", "reload"),
+    ("?", "help"),
+    ("q", "quit"),
+]
+
+
+@pytest.mark.parametrize(("key", "expected"), KEY_TABLE)
+def test_key_mapping_covers_each_documented_key(key: Any, expected: str) -> None:
+    assert browse.key_of(key if isinstance(key, int) else ord(key)) == expected
+
+
+@pytest.mark.parametrize("key", ["z", "x", "Q", "\t", "J"])
+def test_an_undocumented_key_maps_to_nothing(key: str) -> None:
+    assert browse.key_of(ord(key)) is None
+    assert browse.key_of(-1) is None
+
+
+# --- reload and help keep the open screen -------------------------------------------------------
+
+
+def test_reload_on_the_detail_screen_re_reads_the_detail_and_keeps_the_scroll(
+    config: str, state_dir: Path
+) -> None:
+    seed(state_dir)
+    source = browse.Source.open(ns(), config)
+    rows, _ = source.rows()
+    view = browseview.View(rows=rows, truncated=False, header="h")
+    assert browse.dispatch(view, source, "enter", 24) is True
+    shown = view.detail_id
+    assert view.mode == "detail" and shown is not None
+    assert not any("agree" in line for line in view.body)
+    put_outcome(state_dir, shown, "agree", actor="human:ann")
+    assert browse.dispatch(view, source, "reload", 24) is True
+    assert view.mode == "detail"
+    assert view.body == source.detail(shown)
+    assert any("agree" in line for line in view.body)
+
+
+def test_reload_on_the_stats_screen_re_reads_the_records(config: str, state_dir: Path) -> None:
+    seed(state_dir)
+    source = browse.Source.open(ns(), config)
+    rows, _ = source.rows()
+    view = browseview.View(rows=rows, truncated=False, header="h")
+    assert browse.dispatch(view, source, "stats", 24) is True
+    before = list(view.body)
+    put_decision(state_dir, did(9), when=ts(9), policy="p", scope=REPO, repo=REPO)
+    assert browse.dispatch(view, source, "reload", 24) is True
+    assert view.mode == "stats"
+    assert view.body == source.stats() and view.body != before
+
+
+# --- a terminal that is gone ------------------------------------------------------------------
+
+
+def test_a_dead_stdin_ends_the_loop_like_q(
+    config: str, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(state_dir)
+    monkeypatch.setattr(browse, "_stdin_is_dead", lambda: True)
+    screen = Screen([-1])
+    run(screen, config)
+    assert screen.keys == []  # it stopped at the first empty read, not at the fallback q
+
+
+def test_an_idle_poll_with_a_live_stdin_keeps_looping(
+    config: str, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(state_dir)
+    monkeypatch.setattr(browse, "_stdin_is_dead", lambda: False)
+    screen = Screen([-1, -1, ord("q")])
+    run(screen, config)
+    assert screen.keys == []
+
+
+def test_stdin_is_dead_sees_a_hung_up_pipe_and_not_a_live_one() -> None:
+    r, w = os.pipe()
+    saved = os.dup(0)
+    try:
+        os.dup2(r, 0)
+        assert browse._stdin_is_dead() is False  # noqa: SLF001
+        os.close(w)
+        w = -1
+        assert browse._stdin_is_dead() is True  # noqa: SLF001
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(r)
+        if w != -1:
+            os.close(w)
 
 
 # --- read-only --------------------------------------------------------------------------------
@@ -355,6 +558,10 @@ def test_browsing_writes_nothing(config: str, state_dir: Path) -> None:
     assert {p.name for p in state_dir.iterdir()} <= names | {"state.db-wal", "state.db-shm"}
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 22), reason="a read-only WAL database needs SQLite 3.22"
+)
 def test_browsing_works_from_a_read_only_state_directory(config: str, state_dir: Path) -> None:
     seed(state_dir)
     before = snapshot(state_dir)

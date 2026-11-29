@@ -157,14 +157,81 @@ def test_reload_clamps_when_the_decision_is_gone() -> None:
     assert v.cursor == 0
 
 
-def test_help_lists_every_binding_and_any_key_leaves_it() -> None:
+HELP_ENTRIES = [
+    "up, k / down, j",
+    "page up, ctrl-b / page down, space, ctrl-f",
+    "home, g / end, G",
+    "enter, right, l",
+    "s   track records",
+    "left, h, backspace, esc   back",
+    "r   reload from the store",
+    "?   this help; any key leaves it",
+    "q   quit",
+]
+
+
+@pytest.mark.parametrize("entry", HELP_ENTRIES)
+def test_help_lists_each_binding(entry: str) -> None:
+    assert any(line.startswith(entry) for line in bv.HELP_LINES)
     v = view(3)
     assert bv.press(v, "help", 20) is None
-    text = "\n".join(bv.render(v, 30, 80).lines)
-    for word in ("quit", "detail", "stats", "reload", "back"):
-        assert word in text
+    assert any(line.startswith(entry) for line in bv.render(v, 30, 100).lines)
+
+
+def test_any_key_leaves_help_for_the_list() -> None:
+    v = view(3)
+    bv.press(v, "help", 20)
     assert bv.press(v, "down", 20) is None
     assert v.mode == "list"
+
+
+@pytest.mark.parametrize("mode", ["detail", "stats"])
+def test_help_returns_to_the_screen_that_was_open(mode: str) -> None:
+    v = view(3)
+    (v.open_detail if mode == "detail" else v.open_stats)([f"line {n}" for n in range(30)])
+    bv.press(v, "pgdn", 8)
+    top = v.body_top
+    assert top > 0
+    bv.press(v, "help", 8)
+    assert v.mode == "help"
+    assert bv.press(v, "down", 8) is None
+    assert v.mode == mode and v.body_top == top
+
+
+def test_q_quits_from_help() -> None:
+    v = view(3)
+    bv.press(v, "help", 8)
+    assert bv.press(v, "quit", 8) == "quit"
+
+
+@pytest.mark.parametrize(("width", "too_small"), [(19, True), (20, False), (21, False)])
+def test_twenty_columns_is_the_smallest_screen_that_draws(width: int, too_small: bool) -> None:
+    frame = bv.render(view(3), 10, width)
+    assert ("too small" in " ".join(frame.lines)) is too_small
+    assert all(bv.cells(line) <= width - 1 for line in frame.lines)
+
+
+@pytest.mark.parametrize(
+    ("char", "cells"),
+    [
+        ("\u4dc0", 2),
+        ("\u4dff", 2),
+        ("\u3248", 2),
+        ("\u324f", 2),
+        ("\u302e", 2),
+        ("\u302f", 2),
+        ("\u4dbf", 2),  # next to the range: wide in Unicode already
+        ("\u0301", 0),  # a combining accent still has no width
+        ("a", 1),
+    ],
+)
+def test_cells_follow_the_terminal_width_table(char: str, cells: int) -> None:
+    assert bv.cells(char) == cells
+
+
+def test_wrapping_counts_the_libc_wide_characters() -> None:
+    assert bv.wrap("\u4dc0" * 4, 4) == ["\u4dc0\u4dc0", "\u4dc0\u4dc0"]
+    assert bv.clip("\u3248" * 5, 5) == "\u3248\u3248" + bv.ELLIPSIS
 
 
 @pytest.mark.parametrize("field", ["row", "header", "detail", "stats", "status"])
