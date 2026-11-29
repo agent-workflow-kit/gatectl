@@ -15,7 +15,17 @@ import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from gatectl import decisions, engine, export, outcomecmd, policies, setcmd, statscmd, validate
+from gatectl import (
+    decisions,
+    engine,
+    export,
+    outcomecmd,
+    policies,
+    reconcile,
+    setcmd,
+    statscmd,
+    validate,
+)
 from gatectl.context import Context, Result
 from gatectl.errors import InternalError
 
@@ -118,7 +128,7 @@ SPECS: tuple[CommandSpec, ...] = (
 )
 
 # Command name -> handler. A command with no entry fails with "command not implemented".
-# TODO(#32, #33, #34): each implementing issue registers its
+# TODO(#33, #34): each implementing issue registers its
 # handler here, one line per command.
 HANDLERS: dict[str, Handler] = {
     "check": engine.handle,
@@ -126,6 +136,7 @@ HANDLERS: dict[str, Handler] = {
     "export": export.handle,
     "outcome": outcomecmd.handle,
     "policies": policies.handle,
+    "reconcile": reconcile.handle,
     "set": setcmd.handle,
     "show": decisions.handle_show,
     "stats": statscmd.handle,

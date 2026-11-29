@@ -374,6 +374,14 @@ def list_slots(store: Store, *, now: datetime | None = None) -> list[SlotInfo]:
     return [r.info for r in _read(store, now_ts, _ROW_LIMIT) if r.info is not None]
 
 
+def count_dead(store: Store) -> int:
+    """How many rows ``purge_dead`` would delete (dead and unrecognisable); changes nothing, works
+    on a read-only store (``reconcile --dry-run``)."""
+    now_ts = _ts(datetime.now(UTC))
+    rows = _read(store, now_ts, _ROW_LIMIT + 1)  # the same rows ``purge_dead`` looks at
+    return sum(1 for r in rows if r.info is None or not r.info.alive)
+
+
 def purge_dead(store: Store) -> int:
     """Delete the dead and unrecognisable rows in one transaction; returns how many."""
     now_ts = _ts(datetime.now(UTC))

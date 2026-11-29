@@ -762,3 +762,14 @@ def test_a_holder_that_dies_without_releasing_frees_its_slot(sdir: Path, tracker
     finally:
         _reap([proc])
         s.close()
+
+
+def test_count_dead_sees_the_same_rows_as_purge_dead(
+    st: store.Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(slots, "_ROW_LIMIT", 3)
+    _, _, boot = me()
+    for i in range(4):  # one more than the limit: purge_dead looks at limit + 1 rows
+        insert_raw(st, pid=2**22 + i, start="1", boot=boot)
+    assert slots.count_dead(st) == 4
+    assert slots.purge_dead(st) == 4
