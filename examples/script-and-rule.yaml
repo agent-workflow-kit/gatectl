@@ -1,0 +1,54 @@
+# Example 2 of 3: a script check plus a rule check.
+#
+# Checks run in order. A deny ends the run; an escalate does not stop later checks, and a later
+# deny overrides it. A script check is an argv list (never a shell string) whose argv[0] is an
+# ABSOLUTE path; the input JSON arrives on stdin and the exit code decides: 0 allow, 11 deny,
+# 13 escalate, anything else escalates (check_error).
+#
+# SCRIPT. examples/check-scope.sh is a harmless script (it reads stdin and answers allow). The
+# path /opt/gatectl-examples/check-scope.sh below is a placeholder: copy the script to a
+# directory you control (keep the execute bit, chmod +x) and edit argv. `gatectl validate`
+# reports `unresolved_argv0` until the path is an executable file. A script check receives only
+# the environment variables in defaults.script_env_allow plus the check's `env_allow`.
+#
+# STATE. `shadow`: everything runs and is recorded, nothing blocks. Enforce later, as a human,
+# with `gatectl set scope-gate enforced --repo <id>`.
+#
+# INPUT. `head_sha` is the REVISION KEY, required and typed so each decision records which
+# revision it evaluated. `ignore` leaves volatile keys out of the cache key and case identity.
+# The caller may also send `object_type` and `object_id`: they are recorded with the decision
+# and, when `object_id` is absent, the case key is the hash of the whole input minus `ignore`.
+#
+# HOOK. Wire it as a `pre-` hook of the calling tool, with a hook timeout at least 30 s above
+# gatectl's --timeout:
+#
+#   hooks:
+#     pre-push:
+#       - cmd: "gatectl check scope-gate --timeout 60"
+#         timeout: 120
+#
+# The caller's hook list may have no selectors, so `applies_when` below scopes the policy to the
+# actions it guards; other actions answer allow with reason not_applicable and record nothing.
+# See README.md, "Using it as a hook", and docs/interface.md, "Using gatectl as a hook". Run
+# `gatectl validate` before saving this file into your config. Without claude-session installed,
+# `validate` may warn `session_cmd_unresolved`; that is harmless here, because this policy has no
+# agent check.
+#
+# TRY IT:
+#   echo '{"repo": "example.com/org/repo", "head_sha": "0123abcd", "action": "push", "files_changed": 3}' | gatectl check scope-gate
+
+policies:
+  scope-gate:
+    state: shadow
+    timeout: 60s
+    applies_when:
+      - {path: action, op: in, value: [push, merge]}
+    input:
+      require: [repo, head_sha, action, files_changed]
+      types: {repo: string, head_sha: string, action: string, files_changed: integer}
+      ignore: [event_id]
+    checks:
+      # Rule first: a very large change escalates to a human (the script below still runs).
+      - {name: small-change, type: rule, when: [{path: files_changed, op: le, value: 50}], then: allow, else: escalate}
+      # Then the script (placeholder path, see SCRIPT above).
+      - {name: scope, type: script, argv: [/opt/gatectl-examples/check-scope.sh], timeout: 20s}

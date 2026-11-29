@@ -63,6 +63,10 @@ Every step below was run against a clean `HOME` and clean XDG directories; the o
 
 Optional: `gatectl policies` lists policies, states and recommendations, `gatectl decisions --outcome pending` lists the decisions still waiting for a verdict, and `gatectl cron install --dry-run` shows the maintenance block (see Maintenance).
 
+## Examples
+
+[examples/](examples/) has three commented configs, each a policy in `shadow` with its `input` and revision key declared and the hook wiring in its header: [a rule-only gate](examples/rule-only.yaml), [a script plus rule gate](examples/script-and-rule.yaml) (with a harmless [example script](examples/check-scope.sh)) and [an agent-backed gate](examples/agent-backed.yaml). Copy a `policies:` block into your config and run `gatectl validate`; every value is a generic placeholder. The tests load and validate each one.
+
 ## Commands
 
 ```text
