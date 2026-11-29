@@ -4,7 +4,7 @@ Policy decisions (allow / deny / escalate) with first-class shadow mode.
 
 ## Status
 
-Pre-1.0 (0.x): every command in this README is implemented. The interface is specified in [docs/interface.md](docs/interface.md), the decisions are in [docs/design.md](docs/design.md) and the staged implementation plan is in [docs/plan.md](docs/plan.md). 1.0 waits for runs only a human can do: the live suite against the real claude-session and a real model on Linux and WSL, and the macOS checklist (issues #36 and #37). Agents and CI never run the live suite; see Development.
+Pre-1.0 (0.x): every command in this README is implemented. The interface is specified in [docs/interface.md](docs/interface.md), the decisions are in [docs/design.md](docs/design.md) and the staged implementation plan is in [docs/plan.md](docs/plan.md). 1.0 waits for runs only a human can do: the live agent-check tests (issue #27), the live suite against the real claude-session and a real model on Linux and WSL (#36), and the macOS checklist (#37). Agents and CI never run the live suite; see Development.
 
 ## Layer
 
@@ -49,7 +49,7 @@ Every step below was run against a clean `HOME` and clean XDG directories; the o
    gatectl outcome <decision-id> agree --actor human:me
    ```
 
-5. Read the track record. `stats` shows, per policy and repo, the decisions, the misses and `recommend`: `not_yet` until the upper bound on the unsafe-miss rate over distinct `allow` cases is at most `recommend.max_miss_rate` (default 0.05 at `recommend.confidence` 0.95, which takes 59 clean cases), then `enforce`. It is advice only; gatectl never enforces by itself.
+5. Read the track record. `stats` shows, per policy and repo, the decisions, the misses and `recommend`: `not_yet` until the upper bound on the unsafe-miss rate over distinct `allow` cases is at most `recommend.max_miss_rate` (default 0.05 at `recommend.confidence` 0.95, which takes 59 clean cases), then `enforce`. Once the scope is already enforced the advice is `keep` while the bound still holds, otherwise `reconsider`. It is advice only; gatectl never enforces by itself.
 
    ```text
    gatectl stats
@@ -81,7 +81,7 @@ gatectl cron install|uninstall [--dry-run]
 gatectl --version
 ```
 
-`check` prints one JSON object on stdout. Exit codes: 0 allow (or any result in `shadow` or `off`), 11 deny, 13 escalate, 12 operation failed (`validate --probe`), 20 refused, 21 ambiguous id, 1 internal error, 2 usage error. Exit 128+n means a handled signal stopped the command (SIGTERM 143, SIGINT 130, SIGHUP 129): `check` and `validate --probe` record no decision then, so a hook caller counts it as a veto. Setting `enforced` is a human action; `gatectl set <policy> off --all` is the kill switch, and `shadow` and `off` disable veto gates, so watch `post-state-change`. The full rules are in [docs/interface.md](docs/interface.md#commands).
+`check` prints one JSON object on stdout. Exit codes: 0 allow (or any result in `shadow` or `off`), 11 deny, 13 escalate, 12 operation failed (`validate --probe`), 20 refused, 21 ambiguous id, 1 internal error, 2 usage error. Exit 128+n means a handled signal stopped the command (SIGTERM 143, SIGINT 130, SIGHUP 129): `check` and `validate --probe` record no decision then, so a hook caller counts it as a veto. Setting `enforced` is a human action; `gatectl set <policy> off --all` is the kill switch, `set <policy> off|shadow --all` writes every stored scope, but its text output prints only the `*` scope line; `--json` lists every changed scope in `scopes_changed`. and `shadow` and `off` disable veto gates, so watch `post-state-change`. The full rules are in [docs/interface.md](docs/interface.md#commands).
 
 ## Using it as a hook
 

@@ -68,7 +68,7 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Th
 **Goal**: Agent checks through claude-session: the run sequence, slots, the cache, strict artifact validation, cleanup and the probe, plus the bundled plugin.
 **Success Criteria**: every outcome in the agent outcome table maps to its reason against the fake; a usable verdict needs exit 0, outcome `done`, a non-implicit report and a valid, nonce-matching artifact; confidence below the threshold turns an `allow` into `escalate` and never loosens anything else; a cache hit needs no slot; `forget` runs on every path that allocated a session; a hung `exec` and `stop` end the check within its deadline plus 20 s plus `record_reserve` as `escalate`/`timeout`, and every `stop` carries `--grace 2s`; the permission-profile file equals a pinned copy of claude-session's built-in `review` profile (a drift test).
 **Tests**: the fake's full scenario list; slot lease tests with dead holders; cache key tests (volatile `input.ignore` fields, scope, fingerprint file hashes); the nonce and fence tests including `</untrusted` neutralizing in any case; a SIGKILL of gatectl during a run followed by `reconcile`; `validate --probe` against the fake. `live`: the sandboxed round trip, the injection input, three parallel runs, a changed `SKILL.md` changing the fingerprint.
-**Status**: Complete
+**Status**: Complete (the live tests wait on the human run, #27)
 
 ## Stage 5: Outcomes and track records (0.5)
 
