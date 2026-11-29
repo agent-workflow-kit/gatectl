@@ -18,11 +18,11 @@ from typing import Any
 
 import pytest
 
-from gatectl import signals
+from gatectl import engine, inputs, rules, signals
 from gatectl import store as store_mod
 from tests.agent_util import Fake, agent_check, config
-from tests.check_util import REPO, log_lines, rows, write_input
-from tests.command_util import config_file
+from tests.check_util import REPO, isolate, log_lines, rows, write_input
+from tests.command_util import config_file, run
 from tests.proc_util import Tracker, read_pid
 
 PY = sys.executable
@@ -306,3 +306,120 @@ def test_a_signal_during_a_probe_stops_the_session_and_clears_the_marker(
     assert rows(sdir_of(tmp_path), "SELECT key FROM meta WHERE key LIKE 'probe_%'") == []
     assert tmp_entries(tmp_path) == []
     assert [e["event"] for e in log_lines(sdir_of(tmp_path))] == ["terminated"]
+
+
+# --- in process: seams ----------------------------------------------------------------------
+
+
+def _fire(sig: int = signal.SIGTERM) -> None:
+    """Deliver ``sig`` to the installed trap the way the interpreter would (no real signal)."""
+    handler = signal.getsignal(sig)
+    assert callable(handler)
+    handler(sig, None)
+
+
+def test_a_signal_between_checks_ends_the_run_with_no_decision(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir = isolate(monkeypatch, tmp_path)
+    rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "ne", "value": "ok"}],
+            "then": "deny"}  # fmt: skip
+    cfg = config_file(tmp_path, {"policies": {"p": {"checks": [rule, {**rule, "name": "r2"}]}}})
+    real = rules.run_rule
+    calls: list[str] = []
+
+    def once(check: Any, obj: Any) -> Any:
+        calls.append(check.name)
+        _fire(signal.SIGHUP)
+        return real(check, obj)
+
+    monkeypatch.setattr(rules, "run_rule", once)
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert code == 128 + signal.SIGHUP and out == ""
+    assert err == "gatectl: terminated by SIGHUP\n"
+    assert calls == ["r"]  # the second check never ran
+    assert rows(sdir, "SELECT * FROM decisions") == []
+    [event] = log_lines(sdir)
+    assert (event["event"], event["policy"], event["data"]) == (
+        "terminated",
+        "p",
+        {"signal": "SIGHUP"},
+    )
+    assert "decision_id" not in event
+
+
+def test_quiet_silences_the_stderr_line_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "exists"}], "then": "deny"}
+    cfg = config_file(tmp_path, {"policies": {"p": {"checks": [rule]}}})
+    real = rules.run_rule
+    monkeypatch.setattr(rules, "run_rule", lambda *a: (_fire(), real(*a))[1])
+    code, out, err = run(
+        capsys, ["check", "p", "--quiet", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert (code, out, err) == (128 + signal.SIGTERM, "", "")
+
+
+def test_the_handlers_are_restored_after_a_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    before = {s: signal.getsignal(s) for s in signals.HANDLED}
+    rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "exists"}], "then": "deny"}
+    cfg = config_file(tmp_path, {"policies": {"p": {"checks": [rule]}}})
+    run(capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)])
+    assert {s: signal.getsignal(s) for s in signals.HANDLED} == before
+
+
+def test_an_interrupt_before_the_checks_is_exit_130_without_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "exists"}], "then": "deny"}
+    cfg = config_file(tmp_path, {"policies": {"p": {"checks": [rule]}}})
+
+    def boom(*_: Any, **__: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(inputs, "read_input", boom)
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert (code, out, err) == (130, "", "")
+    assert "Traceback" not in err
+
+
+def test_the_session_passes_cancel_to_start_status_and_exec_but_not_to_the_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gatectl import agent  # noqa: PLC0415
+
+    fake = Fake(tmp_path)
+    seen: list[tuple[str, bool]] = []
+    real = agent.runner.run_process
+
+    def spy(gw: Any, spec: Any, **kw: Any) -> Any:
+        verb = next(
+            a for a in spec.argv if a in ("start", "exec", "status", "list", "stop", "forget")
+        )
+        seen.append((verb, kw.get("cancel") is not None))
+        return real(gw, spec, **kw)
+
+    monkeypatch.setattr(agent.runner, "run_process", spy)
+    from tests.agent_util import FAST  # noqa: PLC0415
+
+    sdir = isolate(monkeypatch, tmp_path)
+    cfg = config(fake)
+    config_path = config_file(tmp_path, cfg)
+    monkeypatch.setattr(engine, "default_env", lambda: engine.Env(limits=FAST))
+    from gatectl.cli import main as cli_main  # noqa: PLC0415
+
+    cli_main(["check", "p", "--config", config_path, "--input", write_input(tmp_path, INPUT)])
+    by_verb = dict(seen)
+    assert by_verb["start"] and by_verb["exec"] and by_verb["status"]
+    assert not any(flag for verb, flag in seen if verb in ("list", "stop", "forget"))
+    assert sdir.exists()

@@ -164,6 +164,7 @@ Not probed live, by design: an end reason `timeout` on a `done` run and exit 13 
 | `inputhash.py` | canonical input serialization and `input_sha256` |
 | `errors.py` | errors that carry an exit code (usage 2, not found 10, ambiguous 21) |
 | `hooks.py`, `supervisor.py` | the hook runner, the job format and the launcher; the detached supervisor process (`python -I -m gatectl.supervisor`) that runs a check's `post-decision` hooks (started with `-I`, so gatectl must be an installed package of that interpreter; a supervisor that cannot start is silent) |
+| `signals.py` | `Trap` (flag-only SIGTERM/SIGINT/SIGHUP handlers, restored on exit) and `Terminated` (a `BaseException`, so no `except Exception` turns a signal into a verdict); `check`, `validate --probe` and the awaited hooks of `outcome` and `set` share it; `cli.main` maps `Terminated` to 128 plus the signal |
 | `gateway.py` | every subprocess call, so tests substitute fakes |
 | `plugin/` (package data) | the bundled plugin: `.claude-plugin/plugin.json`, `skills/gate-check/SKILL.md`, the placeholder files, the permission profile file (a copy of claude-session's built-in `review` profile, added in the plan's agent stage, with a test that fails when it drifts from a pinned copy of the built-in) |
 

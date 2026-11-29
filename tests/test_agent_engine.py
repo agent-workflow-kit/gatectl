@@ -1006,8 +1006,7 @@ def test_an_interrupt_during_the_run_still_forgets_the_session_and_frees_everyth
     monkeypatch.setattr(agentjudge, "judge", interrupted)
     path = config_file(tmp_path, config(fake))
     argv = ["check", "p", "--config", path, "--input", write_input(tmp_path, INPUT)]
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(argv)
+    assert cli.main(argv) == 130  # no traceback: the interrupt is an exit code now
     assert fake.unforgotten() == []
     assert fake.verbs().count("forget") == 1
     nothing_left(sdir)

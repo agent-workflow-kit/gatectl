@@ -19,19 +19,13 @@ is a log event and never raises; ``fire`` never raises either.
 from __future__ import annotations
 
 import os
-import signal
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from types import FrameType
-from typing import Any
 
-from gatectl import audit, hooks
+from gatectl import audit, hooks, signals
 from gatectl.config_models import HookEntry
 from gatectl.gateway import Gateway, SubprocessGateway
-
-_HANDLED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 @dataclass(frozen=True)
@@ -179,32 +173,13 @@ def fire(
 def _await(
     gw: Gateway, events: Sequence[hooks.HookEvent], state: Path, environ: Mapping[str, str]
 ) -> None:
-    stop = [False]
-
-    def on_signal(signum: int, frame: FrameType | None) -> None:
-        stop[0] = True
-
-    def cancel() -> bool:
-        return stop[0]
-
-    saved: dict[int, Any] = {}
-    if threading.current_thread() is threading.main_thread():
-        for sig in _HANDLED:
-            try:
-                saved[sig] = signal.signal(sig, on_signal)
-            except (OSError, ValueError):
-                pass
-    try:
+    """Run the awaited hooks; a handled signal kills the running hook's group (``cancel``) and
+    skips the rest. The command's own answer is already printed and its exit code stands."""
+    with signals.Trap() as trap:
         for ev in events:
-            if stop[0]:
+            if trap.is_set():
                 break
             try:
-                hooks.run_hooks(gw, ev, state_dir=state, environ=environ, cancel=cancel)
+                hooks.run_hooks(gw, ev, state_dir=state, environ=environ, cancel=trap.is_set)
             except Exception:  # noqa: S112  (a hook problem never reaches the command)
                 continue
-    finally:
-        for sig, previous in saved.items():
-            try:
-                signal.signal(sig, previous)
-            except (OSError, ValueError, TypeError):
-                pass

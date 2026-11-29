@@ -405,11 +405,18 @@ def run(ctx: Context, env: Env) -> Result:
                 state.warnings.append("config_problem")
             return _decide(state)
         except signals.Terminated as stop:  # nothing is recorded; what ran is already stopped
-            _log("terminated", policy=name, scope=scope.scope,
-                 data={"signal": signals.name_of(stop.signum)})  # fmt: skip
+            _log_terminated(name, scope.scope, stop)
             raise
         except Exception as exc:  # the state is known: shadow never blocks, enforced fails closed
+            if trap.is_set():  # a failure while stopping is not a decision either
+                stop = trap.terminated()
+                _log_terminated(name, scope.scope, stop)
+                raise stop from None
             return _failure(state, exc)
+
+
+def _log_terminated(policy: str, scope: str, stop: signals.Terminated) -> None:
+    _log("terminated", policy=policy, scope=scope, data={"signal": signals.name_of(stop.signum)})
 
 
 def _off(run: _Run) -> Result:
