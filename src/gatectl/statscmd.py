@@ -14,6 +14,7 @@ decision with no ``case_key`` is a case of its own (it can never hide a miss ins
 
 from __future__ import annotations
 
+import argparse
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -298,7 +299,15 @@ def _records(store: Store, loaded: LoadedConfig, filters: history.Filters) -> li
     return out
 
 
-def _text(records: list[dict[str, Any]]) -> str:
+def filters_of(args: argparse.Namespace) -> history.Filters:
+    """The filters of ``stats`` (``--since``, ``--policy``, ``--repo``), validated."""
+    since = None
+    if args.since is not None:
+        since = format_ts(parse_since(args.since, datetime.now(UTC)))
+    return history.Filters(since=since, policy=parse_policy(args.policy), scope=args.repo)
+
+
+def render_text(records: list[dict[str, Any]]) -> str:
     if not records:
         return "no records"
     lines: list[str] = []
@@ -324,10 +333,8 @@ def _text(records: list[dict[str, Any]]) -> str:
 
 def handle(ctx: Context) -> Result:
     args = ctx.args
-    since = None
-    if args.since is not None:
-        since = format_ts(parse_since(args.since, datetime.now(UTC)))
-    filters = history.Filters(since=since, policy=parse_policy(args.policy), scope=args.repo)
+    filters = filters_of(args)
+    since = filters.since
     loaded = load_for_command(ctx.command, args, ctx.config)
     store = store_mod.open_store(create=False)
     records: list[dict[str, Any]] = []
@@ -339,6 +346,6 @@ def handle(ctx: Context) -> Result:
             records = build_records(store, loaded, filters)
     return Result(
         payload={"since": since, "records": records},
-        text=_text(records),
+        text=render_text(records),
         stderr=warning(ctx, loaded),
     )

@@ -24,7 +24,7 @@ WARN_INVALID = "repo_invalid"
 WARN_MISMATCH = "repo_mismatch"
 
 # The commands whose ``--repo`` may be ``*`` (interface.md, Scope). ``check`` never takes it.
-STAR_COMMANDS = frozenset({"decisions", "stats", "policies", "set"})
+STAR_COMMANDS = frozenset({"decisions", "stats", "policies", "set", "browse"})
 
 
 def check_repo_flag(command: str, value: str | None) -> str | None:

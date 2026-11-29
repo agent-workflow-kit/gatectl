@@ -276,7 +276,7 @@ Every state row stores the fingerprint of its own scope's effective definition a
 
 ## Commands
 
-All commands take `--json`, `--config PATH`, `--verbose`, `--quiet`, `--actor` and a repeatable `--decision-id` (Global flags). `--version` prints `gatectl <version>`. `--repo` accepts `*` for scope `*` in `decisions`, `stats`, `policies` and `set`.
+All commands take `--json`, `--config PATH`, `--verbose`, `--quiet`, `--actor` and a repeatable `--decision-id` (Global flags). `--version` prints `gatectl <version>`. `--repo` accepts `*` for scope `*` in `decisions`, `browse`, `stats`, `policies` and `set`.
 
 ### `check`
 
@@ -299,6 +299,10 @@ All commands take `--json`, `--config PATH`, `--verbose`, `--quiet`, `--actor` a
 `gatectl stats [--policy P] [--repo R] [--since T]`. Track records and recommendations (Track records and recommendation).
 
 `stats` is read-only: it creates, migrates and writes nothing. With no `state.db` and no audit history there are no records (text `no records`, JSON `records: []`); a missing `state.db` with audit history exits 1 with `state_db_missing`. A config that cannot be loaded exits 2. A stored decision or outcome that does not follow its grammar (an invalid time, key, case key, `checks_json`, reason, signal or actor kind, or an outcome other than `agree` or `disagree`) exits 1 with the fixed text `state.db holds an invalid decision row`, never printing the value. The text form prints one block per record; a record whose policy is not configured is marked `(policy removed)` and one whose fingerprint is not the current one `(old)`. `upper_bound` is rounded up as described under Track records and recommendation. In `reason_counts`, a decision none of whose check entries has a reason is counted once under its own decision reason (so `all_passed` appears), where an entry with a `null` reason does not count on its own.
+
+### `browse`
+
+`gatectl browse [--since T] [--policy P] [--repo R] [--object-id X] [--outcome pending|agree|disagree] [--decision allow|deny|escalate] [--declared key=value] [--limit N]`. An interactive, read-only terminal view of the decisions (as `decisions`), one decision in full (as `show`) and the track records (as `stats`). Requires a TTY on stdin and stdout (exit 2 otherwise); see TUI.
 
 ### `set`
 
@@ -350,14 +354,14 @@ The table is read with `crontab -l` (exit 1 with the single line `no crontab for
 |---|---|
 | 0 | `check`: allow, or any result in `shadow` or `off`; other commands: success |
 | 1 | internal error; `check` also uses it when the policy's state is unknown (config or database unreadable, or `state.db` missing, or present with no `meta.schema_version` row (an empty or schema-less file, or one SQLite reports as not a database (`file is not a database`: an invalid or damaged header); corruption beyond the header stays a plain exit 1), while `audit.jsonl` in the same directory is not empty: `state_db_missing`; gatectl never creates a new database over an existing history; restore the database, or move `audit.jsonl` aside on purpose; `policies`, `decisions` and `show` open `state.db` the same way and exit 1 with `state_db_missing` in the same state, while with no history a missing `state.db` is an empty store for them) and for any internal failure while the state is `enforced` |
-| 2 | usage error: bad flags, an unknown policy, a config error, a bad `--timeout`, no `--input` with a TTY stdin |
+| 2 | usage error: bad flags, an unknown policy, a config error, a bad `--timeout`, no `--input` with a TTY stdin, `browse` without a TTY on stdin and stdout, `browse --json` |
 | 10 | not found: a decision id |
 | 11 | `check` in `enforced`: deny |
 | 12 | the requested operation failed for an expected reason (`validate --probe` failed; the session `list` of `reconcile` failed) |
 | 13 | `check` in `enforced`: escalate |
 | 20 | refused: `set ... enforced` without a human (`human_required`) |
 | 21 | ambiguous decision-id prefix |
-| 128+n | stopped by a handled signal (SIGTERM 143, SIGINT 130, SIGHUP 129): `check` and `validate --probe` record no decision (Check order, Signals); a result already committed keeps its own exit code |
+| 128+n | stopped by a handled signal (SIGTERM 143, SIGINT 130, SIGHUP 129): `check` and `validate --probe` record no decision (Check order, Signals), and `browse` ends after restoring the terminal (TUI); a result already committed keeps its own exit code |
 
 There are no tool-specific codes above 22; a process stopped by a signal exits 128 plus the signal number (Check order, Signals). In `shadow` and `off`, gatectl never exits with anything but 0 for a decision it could evaluate: when the state is known to be `shadow` or `off` and a later step fails (for example the decision cannot be written), `check` exits 0 with no `decision_id` key, the would-be `decision` and `reason` kept, an `error` object and a warning on stderr, because nothing may rely on a shadow result. `BEGIN IMMEDIATE` waits at most `defaults.record_reserve` (default 2 s) for the write lock; a reader never takes the write lock and never blocks on a writer in the steady state (WAL; it retries transient busy-class errors for at most about 2 s). A lock timeout in step 8 is a failure after the state is known: exit 0 with `error` in `shadow`, exit 1 in `enforced`, and the check retries the transaction once before failing. `state.db-wal` and `state.db-shm` are part of the database: do not remove them by hand.
 
@@ -513,7 +517,15 @@ gatectl stores no labelled objects and has no label commands. Its claude-session
 
 ## TUI
 
-None in v1. A `browse` view of decisions and track records is a 1.x candidate.
+`gatectl browse` is the one interactive command. It is a read-only terminal view of the decisions and the track records, built on the standard library's `curses` (no dependency).
+
+- **Terminal required.** Both stdin and stdout must be a TTY, else it exits 2 with the fixed line `gatectl: usage: browse needs a terminal: stdin and stdout must both be a TTY` (no flag value is echoed; the fixed line is printed once the global checks of `--repo`, `--actor`, `--decision-id` and the choices of `--outcome` and `--decision` have passed, and the checks of `--since`, `--policy`, `--limit` and `--declared` come after it). `--json` exits 2 (`browse has no JSON form`).
+- **Flags.** The filters of `decisions` (`--since`, `--policy`, `--repo` including `*`, `--object-id`, `--outcome`, `--decision`, `--declared`, `--limit`), validated the same way (a bad one exits 2 before the terminal is touched; an unknown `--policy` exits 2). The list is `decisions` for those filters, one line per decision, newest first, with the same line text. The detail screen is the text of `show` for the selected decision. The track-record screen is the text of `stats` for `--policy`, `--repo` and `--since` (the other filters do not apply to records). The initial load errors exit like the three commands (config 2, `state_db_missing` 1, a tampered row 1); a later failed load (reload, detail, stats) keeps the screen and puts one sanitized line in the status bar.
+- **Read-only.** The store is opened read-only for each load and closed again (a missing `state.db` with no audit history is an empty list; it is never created). It never writes `state.db`, `audit.jsonl` or `log.jsonl` and takes no write lock. As for any reader of a WAL database, SQLite may create or touch the `state.db-wal` and `state.db-shm` sidecars, and the store's directory vetting may tighten the mode of the state directory (to 0700) and of the sidecars (to 0600).
+- **Untrusted text.** Every string from the store is sanitized (Untrusted text) by the shared renderers and again when the screen is drawn; a line is cut (list) or wrapped (detail, stats) to the terminal width by display width, so stored text can never reach the terminal as a control or escape sequence.
+- **Keys.** `up`/`k`, `down`/`j` move or scroll; `page up`/`ctrl-b`, `page down`/`space`/`ctrl-f` page; `home`/`g`, `end`/`G` first or last; `enter`/`right`/`l` opens the selected decision; `s` shows the track records (again, back); `left`/`h`/`backspace`/`esc` goes back; `r` reloads the list (the cursor stays on the same decision when it is still listed) and, on the detail or track-record screen, the open screen too; `?` shows the keys and any key returns to the screen that was open; `q` quits from every screen.
+- **Fixed at launch.** The window and the configuration are fixed when `browse` starts: a relative `--since` (`7d`) is resolved to one instant at launch and `r` keeps that instant, and the config is read once. Restart `browse` to move them.
+- **Terminal handling.** A resize redraws at the new size; a terminal narrower than 20 columns or lower than 4 rows shows `terminal too small` instead of the layout. The terminal is restored on every exit path. SIGTERM, SIGINT and SIGHUP end it with exit 128 plus the signal number after the terminal is restored (the keys are read with a 200 ms poll, so a signal takes effect within about that time). Quitting with `q` exits 0. A terminal that disappears without a signal (the other end closed) ends it like `q`, exit 0, when the platform reports a hang-up on stdin (observed on Linux; polling a terminal for it is unreliable on macOS, where only the signal paths above are guaranteed). A missing or unknown `TERM` exits 1 with `gatectl: internal: cannot use the terminal`.
 
 ## Upgrades
 

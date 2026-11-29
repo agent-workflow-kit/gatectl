@@ -95,5 +95,5 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Th
 
 - **0.x** (stages 0 to 7, one minor per stage): the tool is usable from 0.3 for script and rule policies and from 0.4 with agent checks. No `!` before 1.0.
 - **1.0 qualifies when**: the live suite passes on Linux and WSL and the macOS checklist is done; a real policy has run in `shadow`, been enforced by a human and survived a miss-and-recover cycle; the interface and schemas have been stable for a release cycle; the consumers named in the interface registry have wired it without needing a gatectl change.
-- **1.x** (additive): a `browse` TUI for decisions and track records; an optional rate limit on agent runs per hour; a `verify` command if consumers adopt a binding check; an `agent.max_turns` key if the live suite shows a need; more bundled example policies.
+- **1.x** (additive): a `browse` TUI for decisions and track records (done); an optional rate limit on agent runs per hour; a `verify` command if consumers adopt a binding check; an `agent.max_turns` key if the live suite shows a need; more bundled example policies.
 - **2.0**: nothing planned. A breaking change to the policy format or the result shape would start a 2.0.
