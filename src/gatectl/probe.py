@@ -22,6 +22,7 @@ the artifact's ``reasons``) and no config value is echoed.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -34,6 +35,7 @@ from gatectl import (
     clock,
     fingerprint,
     ids,
+    signals,
     slots,
     tmptree,
 )
@@ -147,8 +149,19 @@ def run_probe(loaded: LoadedConfig, env: Env) -> ProbeResult:
 
     store = store_mod.open_store(create=True)
     assert store is not None
-    with store:
-        result = _attempt(loaded, env, store, cfg, window)
+    with store, signals.Trap() as trap:
+        result = _attempt(loaded, env, store, cfg, window, trap.is_set)
+        if trap.is_set():  # stopped by a signal: a failed probe in every respect, then out
+            _clear_marker(store)
+            audit_log = audit.log_record(
+                level="info", event="terminated",
+                data={"signal": signals.name_of(trap.signum or 0), "command": "validate --probe"},
+            )  # fmt: skip
+            try:
+                audit.append_log(audit_log)
+            except Exception:  # noqa: S110 - a log that cannot be written changes nothing
+                pass
+            raise trap.terminated()
         if not result.ok:
             return _failed_with_clear(store, result)
         session_cmd = loaded.session_cmd_resolved()
@@ -175,6 +188,7 @@ def _attempt(
     store: store_mod.Store,
     cfg: agent.Settings,
     window: Any,
+    cancel: Callable[[], bool],
 ) -> ProbeResult:
     bundled = fingerprint.bundled_plugin_dir()
     try:
@@ -193,7 +207,7 @@ def _attempt(
         )
     except agentfiles.AgentFilesError as error:
         return _fail(error.reason, error.detail)
-    return _run(loaded, env, store, cfg, prepared, plugin_dirs, session_cmd, window)
+    return _run(loaded, env, store, cfg, prepared, plugin_dirs, session_cmd, window, cancel)
 
 
 def _run(
@@ -205,6 +219,7 @@ def _run(
     plugin_dirs: tuple[str, ...],
     session_cmd: list[str],
     window: Any,
+    cancel: Callable[[], bool],
 ) -> ProbeResult:
     decision_id = ids.new_decision_id()
     if window() < cfg.min_start_budget:
@@ -218,6 +233,7 @@ def _run(
             launch_window=window,
             min_start_budget=cfg.min_start_budget,
             monotonic=env.monotonic,
+            cancel=cancel,
         )
     except Exception:
         return _fail("check_error", "agent slot unavailable")
@@ -230,7 +246,7 @@ def _run(
         try:
             return _launch(
                 loaded, env, store, slot, cfg, prepared, plugin_dirs, session_cmd, window,
-                decision_id,
+                decision_id, cancel,
             )  # fmt: skip
         finally:
             try:
@@ -250,6 +266,7 @@ def _launch(
     session_cmd: list[str],
     window: Any,
     decision_id: str,
+    cancel: Callable[[], bool],
 ) -> ProbeResult:
     state = audit.state_dir()
     try:
@@ -275,7 +292,6 @@ def _launch(
             env_allowlist=cfg.env_allowlist,
             model=cfg.model,
         )
-        # TODO(#35): pass a ``cancel`` that turns true on SIGTERM, SIGINT and SIGHUP.
         try:
             session = agent.run_session(
                 env.gateway,
@@ -287,6 +303,7 @@ def _launch(
                 store=store,
                 slot=slot,
                 monotonic=env.monotonic,
+                cancel=cancel,
             )
         except Exception:  # a bug is a failed probe, never a pass
             return _fail("check_error", "agent run failed")

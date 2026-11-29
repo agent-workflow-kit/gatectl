@@ -32,7 +32,12 @@ is an ``escalate`` entry; a verdict is only as good as ``agentjudge.judge``, the
 can turn a run into an ``allow``. A validated verdict of a ``done`` run is
 written to the cache after the decision is recorded (``_record``), under that decision's id.
 
-Seams: SIGTERM, SIGINT and SIGHUP (TODO(#35)), and the detached ``post-decision`` hook supervisor
+Signals (``signals.Trap``, installed once the state is known): a handled signal only sets a flag;
+the script runner, the agent session and the checkpoints between checks notice it, stop what was
+started, and ``Terminated`` ends the run with the ``terminated`` log event, no decision and no
+cache row (``cli.main`` exits 128 plus the signal number).
+
+Seam: the detached ``post-decision`` hook supervisor
 that starts after the descriptors are pointed at ``/dev/null`` (``Result.after_detach``;
 ``hooks.start_detached``).
 """
@@ -61,6 +66,7 @@ from gatectl import (
     plan,
     rules,
     runner,
+    signals,
     slots,
     tmptree,
 )
@@ -316,6 +322,7 @@ class _Run:
     would_be: Combined | None = None
     decision_id: str | None = None
     script_n: int = 0
+    trap: signals.Trap | None = None
     out_of_budget: bool = False  # a script check was refused for want of budget (not its text)
     # (cache key, validated verdict, ttl) of fresh agent results, written once the decision is
     # recorded (the row names that decision as its producer).
@@ -329,6 +336,14 @@ class _Run:
         if self.decision_id is None:
             self.decision_id = ids.new_decision_id()
         return self.decision_id
+
+    def cancelled(self) -> bool:
+        return self.trap is not None and self.trap.is_set()
+
+    def checkpoint(self) -> None:
+        """Raise ``Terminated`` when SIGTERM, SIGINT or SIGHUP has arrived."""
+        if self.trap is not None:
+            self.trap.checkpoint()
 
     def budget(self) -> float:
         """``R``: the deadline minus now minus the record reserve."""
@@ -382,16 +397,19 @@ def run(ctx: Context, env: Env) -> Result:
         ctx, env, loaded, name, policy, scope, fingerprint, resolved, raw, obj,
         deadline, reserve, list(scope.warnings),
     )  # fmt: skip
-    try:
-        # todo(#35): from here the checks run; #35 installs the SIGTERM, SIGINT and SIGHUP
-        # handlers (stop what was started, a `terminated` log event, remove tmp/<decision_id>/,
-        # no raw KeyboardInterrupt traceback, exit 128 plus the signal number).
-        repo = None if scope.scope == STAR else scope.scope
-        if loaded.warns_config_problem_for(name, repo):
-            state.warnings.append("config_problem")
-        return _decide(state)
-    except Exception as exc:  # the state is known: shadow never blocks, enforced fails closed
-        return _failure(state, exc)
+    with signals.Trap() as trap:
+        state.trap = trap
+        try:
+            repo = None if scope.scope == STAR else scope.scope
+            if loaded.warns_config_problem_for(name, repo):
+                state.warnings.append("config_problem")
+            return _decide(state)
+        except signals.Terminated as stop:  # nothing is recorded; what ran is already stopped
+            _log("terminated", policy=name, scope=scope.scope,
+                 data={"signal": signals.name_of(stop.signum)})  # fmt: skip
+            raise
+        except Exception as exc:  # the state is known: shadow never blocks, enforced fails closed
+            return _failure(state, exc)
 
 
 def _off(run: _Run) -> Result:
@@ -530,6 +548,7 @@ def _script_entry(run: _Run, check: ScriptCheck) -> Entry:
             state_dir=audit.state_dir(),
             decision_id=decision_id,
             n=run.script_n,
+            cancel=run.cancelled,
         )
     except Exception:  # an invalid env list or an unstartable check is a bug, not a verdict
         _log("warning", "warn", message="a script check could not be started",
@@ -555,6 +574,7 @@ def _run_checks(run: _Run) -> list[Entry]:
     denied = False
     try:
         for check in order:
+            run.checkpoint()
             if isinstance(check, AgentCheck):
                 continue
             if denied:
@@ -566,15 +586,18 @@ def _run_checks(run: _Run) -> list[Entry]:
             else:
                 assert isinstance(check, ScriptCheck)
                 entries.append(_script_entry(run, check))
+            run.checkpoint()  # a cancelled script check is an entry nobody may record
             denied = denied or entries[-1].verdict == "deny"
         so_far = combine(entries).decision if entries else "allow"
         for check in order:
+            run.checkpoint()
             if not isinstance(check, AgentCheck):
                 continue
             if so_far != "allow":
                 entries.append(skipped(check))
                 continue
             entries.append(_agent_entry(run, check))
+            run.checkpoint()
             so_far = combine(entries).decision
     finally:
         _remove_tmp(run)
@@ -692,6 +715,7 @@ def _run_agent(run: _Run, check: AgentCheck, finish: _Finish) -> Entry:
                 launch_window=window,
                 min_start_budget=cfg.min_start_budget,
                 monotonic=env.monotonic,
+                cancel=run.cancelled,
             )
         except InternalError:
             return finish("escalate", "check_error", "agent slot unavailable")
@@ -725,7 +749,6 @@ def _run_agent(run: _Run, check: AgentCheck, finish: _Finish) -> Entry:
                     repo=None if run.scope.scope == STAR else run.scope.scope,
                     model=cfg.model,
                 )
-                # TODO(#35): pass a ``cancel`` that turns true on SIGTERM, SIGINT and SIGHUP.
                 result = agent.run_session(
                     env.gateway,
                     launch,
@@ -736,9 +759,12 @@ def _run_agent(run: _Run, check: AgentCheck, finish: _Finish) -> Entry:
                     store=store,
                     slot=slot,
                     monotonic=env.monotonic,
+                    cancel=run.cancelled,
                 )
             finally:
                 _delete_agent_files(run, files)
+        if result.cancelled:  # after the clean-up: no warnings, no cache row, no entry
+            raise run.trap.terminated() if run.trap is not None else RuntimeError("cancelled")
         for code in result.warnings:
             _log(
                 "warning", "warn", message=f"agent_{code}", policy=run.name,
@@ -814,6 +840,7 @@ def _record(
     identity: inputs.Identity | None,
 ) -> Result:
     ctx, policy = run.ctx, run.policy
+    run.checkpoint()
     decision_id = run.new_id()
     actor = _actor(ctx, run.loaded)
     input_hash = _input_hash(run)
@@ -833,6 +860,7 @@ def _record(
     with store:
 
         def body() -> tuple[store_mod.Resolved, str]:
+            run.checkpoint()  # last point at which a signal still means "no decision"
             resolved = store.effective(
                 run.name, run.scope.scope, policy.state, indeterminate=run.scope.indeterminate
             )

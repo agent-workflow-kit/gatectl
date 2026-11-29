@@ -7,13 +7,14 @@ import errno
 import json
 import os
 import re
+import signal
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from typing import Any, NoReturn
 
-from gatectl import PROCESS_STARTED, __version__, commands, errors, ids, scope
+from gatectl import PROCESS_STARTED, __version__, commands, errors, ids, scope, signals
 from gatectl.commands import CommandSpec, Context, Result
 from gatectl.sanitize import sanitize
 
@@ -305,6 +306,14 @@ def main(argv: list[str] | None = None) -> int:
         if result.after_detach is not None:
             _after_detach(result.after_detach)
         return code
+    except signals.Terminated as stop:  # stopped by SIGTERM, SIGINT or SIGHUP: no decision, no JSON
+        if not ns.quiet:
+            _write(
+                sys.stderr, _stderr_line(f"gatectl: terminated by {signals.name_of(stop.signum)}")
+            )
+        return stop.exit_code
+    except KeyboardInterrupt:  # SIGINT before anything was started (the traps come later)
+        return 128 + int(signal.SIGINT)
     except Exception as exc:  # the envelope hides the text of anything that is not ours
         return _error_exit(exc, json_mode=ns.json, is_check=is_check, policy=policy)
 
