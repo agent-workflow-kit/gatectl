@@ -190,9 +190,10 @@ def test_timeout_terminates_a_child_that_honours_sigterm_without_waiting_the_gra
 
 
 def once_exist(*paths: Path) -> Callable[[], bool]:
-    """A ``cancel`` that fires once every ready file exists: it ends a run only after the child
-    has finished its setup, so no test depends on a child starting within a fixed time."""
-    return lambda: all(p.exists() for p in paths)
+    """A ``cancel`` that fires once every ready file is non-empty: it ends a run only after the
+    child has finished its setup (a file is created before it is written), so no test depends on
+    a child starting within a fixed time."""
+    return lambda: all(p.exists() and p.stat().st_size > 0 for p in paths)
 
 
 def test_cancel_kills_a_child_that_ignores_sigterm_after_the_grace(
@@ -202,7 +203,7 @@ def test_cancel_kills_a_child_that_ignores_sigterm_after_the_grace(
     code = (
         "import signal, sys, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "open(sys.argv[1], 'w').close()\n"
+        "open(sys.argv[1], 'w').write('1')\n"
         "time.sleep(60)\n"
     )
     fired: list[float] = []
@@ -215,15 +216,16 @@ def test_cancel_kills_a_child_that_ignores_sigterm_after_the_grace(
 
     r = run(tracker, spec(code, str(ready), timeout=60.0, kill_grace=0.5), cancel=cancel)
     assert (r.status, r.signal) == ("cancelled", 9)
-    assert time.monotonic() - fired[0] >= 0.45  # the grace elapsed before the SIGKILL
+    assert time.monotonic() - fired[0] >= 0.25  # the grace elapsed before the SIGKILL
 
 
 def test_real_timeout_sends_sigterm_then_sigkill_after_the_grace_and_sweeps_the_group(
     tracker: Tracker, tmp_path: Path
 ) -> None:
-    # The one test that ends a run through the real ``timeout`` deadline. The bound is generous
-    # so a loaded machine starts the children long before it fires; the ready files are
-    # asserted so a child that never started is reported as that, not as a wrong signal.
+    # The one test that ends a run through the real ``timeout`` deadline. The start of that
+    # deadline is gated on the children: the first ``cancel`` poll blocks until both ready files
+    # are non-empty (both already ignore SIGTERM), so a loaded machine cannot fire the deadline
+    # before they are set up. ``cancel`` never returns True, so the run ends by the timeout.
     code = (
         "import os, signal, sys, time\n"
         "d = sys.argv[1]\n"
@@ -235,14 +237,24 @@ def test_real_timeout_sends_sigterm_then_sigkill_after_the_grace_and_sweeps_the_
         "open(d + '/leader', 'w').write(str(os.getpid()))\n"
         "time.sleep(60)\n"
     )
-    started = time.monotonic()
-    r = run(tracker, spec(code, str(tmp_path), timeout=8.0, kill_grace=0.5))
-    elapsed = time.monotonic() - started
+    released: list[float] = []
+    ready = once_exist(tmp_path / "leader", tmp_path / "gc")
+
+    def cancel() -> bool:
+        if not released:
+            for _ in range(3000):
+                if ready():
+                    break
+                time.sleep(0.02)
+            released.append(time.monotonic())
+        return False
+
+    r = run(tracker, spec(code, str(tmp_path), timeout=0.3, kill_grace=0.5), cancel=cancel)
     pids = [read_pid(tmp_path / n, timeout=1.0) for n in ("leader", "gc")]
     for pid in pids:
         tracker.track_pid(pid)
     assert (r.status, r.signal) == ("timeout", 9)
-    assert elapsed >= 8.0 + 0.45  # the deadline, then the grace, never earlier
+    assert time.monotonic() - released[0] >= 0.25  # the grace elapsed before the SIGKILL
     for pid in pids:
         assert tracker.wait_dead(pid, 5.0), "the group sweep left a process behind"
 

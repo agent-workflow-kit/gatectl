@@ -325,7 +325,7 @@ def test_hostile_grandchild_ignoring_sigterm_escalates_and_leaves_nothing(
                 code,
                 str(tmp_path),
                 timeout=60.0,
-                cancel=lambda: (tmp_path / "gc").exists(),
+                cancel=lambda: (tmp_path / "gc").exists() and (tmp_path / "gc").stat().st_size > 0,
             )
         )
     )
