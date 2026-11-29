@@ -99,7 +99,8 @@ def run(ctx: Context, env: Env) -> Result:
             if lease is None:
                 return _finish(dry, age, True, _Counts(), _Plan())
             plan = _plan(store, loaded, cutoff)
-            counts = _delete(store, plan, cutoff, format_ts(now), env)
+            reload = partial(load_for_command, "prune", ctx.args, ctx.config)
+            counts = _delete(store, plan, cutoff, format_ts(now), env, reload)
             if counts.any:
                 _audit(ctx, loaded, store, age, counts)
             return _finish(dry, age, False, counts, plan)
@@ -129,7 +130,7 @@ def _cutoff(now: datetime, age: timedelta) -> str:
     try:
         return format_ts(now - age)
     except (OverflowError, ValueError):
-        raise UsageError("invalid older-than: too large") from None
+        raise UsageError("invalid --older-than: too large") from None
 
 
 def _format_age(age: timedelta | None) -> str | None:
@@ -145,14 +146,6 @@ def _format_age(age: timedelta | None) -> str | None:
 # --- which decisions are current -------------------------------------------------------------
 
 
-def _has_unreadable(node: Any) -> bool:
-    if isinstance(node, dict):
-        return any(_has_unreadable(v) for v in node.values())
-    if isinstance(node, list):
-        return any(_has_unreadable(v) for v in node)
-    return node == fingerprint_mod.UNREADABLE
-
-
 def _current(loaded: LoadedConfig, name: str, scope: str) -> str | None:
     """The current fingerprint of ``name`` for ``scope``; None when it cannot be trusted."""
     try:
@@ -161,7 +154,7 @@ def _current(loaded: LoadedConfig, name: str, scope: str) -> str | None:
         defined = fingerprint_mod.definition(name, effective.policy, loaded.shared)
     except (ConfigInvalidError, UsageError):
         return None
-    if _has_unreadable(defined):
+    if fingerprint_mod.has_unreadable(defined):
         return None
     return fingerprint_mod.fingerprint_of(defined)
 
@@ -183,7 +176,7 @@ def _plan(store: Store, loaded: LoadedConfig, cutoff: str | None) -> _Plan:
         if policy not in loaded.policies:  # not configured: no current decisions
             plan.doomed.extend(groups)
             continue
-        current = {g[0][1]: _current(loaded, policy, g[0][1]) for g in groups}
+        current = {scope: _current(loaded, policy, scope) for scope in {g[0][1] for g in groups}}
         if any(v is None for v in current.values()):
             if isinstance(policy, str) and ids.is_policy_name(policy):
                 skipped.add(policy)
@@ -223,9 +216,37 @@ def _marks(n: int) -> str:
     return ",".join("?" for _ in range(n))
 
 
-def _delete(store: Store, plan: _Plan, cutoff: str | None, when: str, env: Env) -> _Counts:
+class _Untrusted:
+    """The current fingerprint of a (policy, scope) could not be computed just now."""
+
+
+UNTRUSTED = _Untrusted()
+
+
+def _fresh(reload: Callable[[], LoadedConfig], policy: Any, scope: Any) -> str | None | _Untrusted:
+    """The fingerprint that is current now (config re-read): None when the policy is no longer
+    configured, ``UNTRUSTED`` when it cannot be computed."""
+    try:
+        loaded = reload()
+    except (ConfigInvalidError, UsageError):
+        return UNTRUSTED
+    if policy not in loaded.policies:
+        return None
+    current = _current(loaded, policy, scope)
+    return UNTRUSTED if current is None else current
+
+
+def _delete(
+    store: Store,
+    plan: _Plan,
+    cutoff: str | None,
+    when: str,
+    env: Env,
+    reload: Callable[[], LoadedConfig],
+) -> _Counts:
     counts = _Counts()
     first = True
+    fresh: dict[tuple[Any, Any], str | None | _Untrusted] = {}
 
     def settle() -> None:
         nonlocal first
@@ -233,15 +254,34 @@ def _delete(store: Store, plan: _Plan, cutoff: str | None, when: str, env: Env) 
             env.pause(PAUSE)
         first = False
 
-    for group, _ in plan.doomed:
+    for group, n in plan.doomed:
         assert cutoff is not None
+        policy, scope, fp = group
+        # The plan is older than this group's deletion: re-read the config once per (policy,
+        # scope), so a revert or edit since the plan never deletes what is current now.
+        if (policy, scope) not in fresh:
+            fresh[(policy, scope)] = _fresh(reload, policy, scope)
+        now_current = fresh[(policy, scope)]
+        if isinstance(now_current, _Untrusted):
+            if isinstance(policy, str) and ids.is_policy_name(policy):
+                plan.skipped = sorted({*plan.skipped, policy})
+            continue
+        if now_current == fp:
+            plan.kept_current += n
+            continue
+        after: tuple[str, str] = ("", "")  # keyset: resume after the last (time, id) read
         while True:
-            settle()
-            done = store.transact(partial(_decision_batch, store, group, cutoff))
-            counts.decisions += done[0]
-            counts.outcomes += done[1]
-            if done[0] == 0:
+            # read outside the write lock; the write transaction only deletes by primary key
+            found = store.query(_PICK, (*group, cutoff, after[0], after[0], after[1]))
+            if found:
+                settle()
+                keys = [r[0] for r in found]
+                done = store.transact(partial(_decision_batch, store, group, cutoff, keys))
+                counts.decisions += done[0]
+                counts.outcomes += done[1]
+            if len(found) < BATCH:
                 break
+            after = (found[-1][1], found[-1][0])
     while True:
         settle()
         removed = store.transact(lambda: _cache_batch(store, when))
@@ -255,22 +295,26 @@ def _delete(store: Store, plan: _Plan, cutoff: str | None, when: str, env: Env) 
     return counts
 
 
-def _decision_batch(store: Store, group: Group, cutoff: str) -> tuple[int, int]:
-    found: Sequence[tuple[Any, ...]] = store.query(
-        f"SELECT id FROM decisions WHERE {_OF_GROUP} LIMIT {BATCH}",  # noqa: S608
-        (*group, cutoff),
+_PICK = (
+    f"SELECT id, time FROM decisions WHERE {_OF_GROUP} AND (time > ? OR (time = ? AND id > ?))"
+    f" ORDER BY time, id LIMIT {BATCH}"
+)
+
+
+def _decision_batch(
+    store: Store, group: Group, cutoff: str, keys: Sequence[Any]
+) -> tuple[int, int]:
+    """Delete these decisions (by primary key) and their outcomes, each only if it still
+    matches the group and the cutoff."""
+    live = (
+        f"id IN ({_marks(len(keys))}) AND policy = ? AND scope = ? AND fingerprint = ? AND time < ?"
     )
-    if not found:
-        return 0, 0
-    keys = [r[0] for r in found]
+    args = (*keys, *group, cutoff)
     outcomes = store.execute(
-        f"DELETE FROM outcomes WHERE decision_id IN ({_marks(len(keys))})",  # noqa: S608
-        keys,
+        f"DELETE FROM outcomes WHERE decision_id IN (SELECT id FROM decisions WHERE {live})",  # noqa: S608
+        args,
     )
-    decisions = store.execute(
-        f"DELETE FROM decisions WHERE id IN ({_marks(len(keys))})",  # noqa: S608
-        keys,
-    )
+    decisions = store.execute(f"DELETE FROM decisions WHERE {live}", args)  # noqa: S608
     return decisions, outcomes
 
 

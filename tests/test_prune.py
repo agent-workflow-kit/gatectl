@@ -150,6 +150,114 @@ def test_a_policy_whose_definition_is_invalid_is_skipped_too(
     assert ids_in(state_dir) == {did(1)}
 
 
+def test_a_policy_named_unreadable_or_with_that_value_is_not_skipped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    data = policy_config(
+        tmp_path,
+        {
+            "unreadable": {"checks": [rule()]},
+            "r": {
+                "checks": [
+                    rule("unreadable", when=[{"path": "x", "op": "eq", "value": "unreadable"}])
+                ]
+            },
+            "s": {"checks": [{"name": "s", "type": "script", "argv": ["/bin/true", "unreadable"]}]},
+        },
+    )
+    path = write_config(tmp_path, data)
+    for n, name in enumerate(["unreadable", "r", "s"]):
+        put_decision(state_dir, did(n), when=MID, policy=name, fingerprint=FP)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d")
+    assert code == 0 and doc["skipped_policies"] == []
+    assert doc["deleted"]["decisions"] == 3 and ids_in(state_dir) == set()
+
+
+def test_a_configured_policy_name_outside_the_grammar_is_skipped_but_not_listed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    path = write_config(tmp_path, policy_config(tmp_path, {"Bad Name": {"checks": [rule()]}}))
+    put_decision(state_dir, did(1), when=MID, policy="Bad Name", fingerprint=FP)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d")
+    assert code == 0 and doc["skipped_policies"] == []
+    assert ids_in(state_dir) == {did(1)}
+
+
+def test_a_dry_run_reports_skipped_policies(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    path = write_config(tmp_path, policy_config(tmp_path, {"p": {"checks": "nope"}}))
+    put_decision(state_dir, did(1), when=MID, fingerprint=FP)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d", "--dry-run")
+    assert code == 0 and doc["dry_run"] is True and doc["skipped_policies"] == ["p"]
+    assert doc["deleted"] == ZERO
+
+
+def test_an_invalid_repo_override_skips_the_policy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], state_dir: Path
+) -> None:
+    data = policy_config(tmp_path)  # the global definition is valid
+    data["repos"] = {REPO: {"policies": {"p": {"checks": "nope"}}}}
+    path = write_config(tmp_path, data)
+    put_decision(state_dir, did(1), when=MID, scope=REPO, repo=REPO, fingerprint=FP)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d")
+    assert code == 0 and doc["skipped_policies"] == ["p"]
+    assert ids_in(state_dir) == {did(1)}
+
+
+def test_a_config_change_between_the_plan_and_the_delete_keeps_what_became_current(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = write_config(tmp_path, policy_config(tmp_path))
+    config_path = Path(path)
+    original_text = config_path.read_text(encoding="utf-8")
+    original = current_fp(path)
+    variant = policy_config(tmp_path, {"p": {"checks": [rule()], "input": {"ignore": ["x"]}}})
+    put_decision(state_dir, did(1), when=MID, fingerprint=original)
+    # at plan time the config is the variant, so the decision is stale ...
+    config_path.write_text(json.dumps(variant), encoding="utf-8")
+    real_plan = prune._plan
+
+    def plan_then_revert(*args: object, **kwargs: object) -> prune._Plan:
+        planned = real_plan(*args, **kwargs)  # type: ignore[arg-type]
+        assert planned.doomed and planned.kept_current == 0
+        config_path.write_text(original_text, encoding="utf-8")
+        return planned
+
+    monkeypatch.setattr(prune, "_plan", plan_then_revert)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d")
+    assert code == 0 and doc["deleted"]["decisions"] == 0 and doc["kept_current"] == 1
+    assert ids_in(state_dir) == {did(1)}
+
+
+def test_a_config_that_becomes_invalid_before_the_delete_skips_the_policy(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = write_config(tmp_path, policy_config(tmp_path))
+    put_decision(state_dir, did(1), when=MID, fingerprint=FP)
+    config_path = Path(path)
+    real_plan = prune._plan
+
+    def plan_then_break(*args: object, **kwargs: object) -> prune._Plan:
+        planned = real_plan(*args, **kwargs)  # type: ignore[arg-type]
+        assert planned.doomed
+        config_path.write_text(
+            json.dumps({"policies": {"p": {"checks": "nope"}}}), encoding="utf-8"
+        )
+        return planned
+
+    monkeypatch.setattr(prune, "_plan", plan_then_break)
+    code, doc, _ = prune_run(capsys, path, "--older-than", "1d")
+    assert code == 0 and doc["skipped_policies"] == ["p"] and doc["deleted"]["decisions"] == 0
+    assert ids_in(state_dir) == {did(1)}
+
+
 # --- the age and the cache -------------------------------------------------------------------
 
 
@@ -220,6 +328,7 @@ def test_show_on_a_pruned_id_exits_10(
     prune_run(capsys, cfg, "--older-than", "1d")
     code, out, err = run(capsys, ["show", did(1), "--config", cfg])
     assert code == 10 and out == "" and "not_found" in err
+    assert err == "gatectl: not_found: no such decision\n"
 
 
 # --- dry runs --------------------------------------------------------------------------------
@@ -290,7 +399,9 @@ def test_a_reconcile_lease_does_not_block_prune(
 # --- batches and concurrency -----------------------------------------------------------------
 
 
-def _bulk(state_dir: Path, n: int, *, policy: str = "gone") -> None:
+def _bulk(
+    state_dir: Path, n: int, *, policy: str = "gone", fingerprint: str = FP, start: int = 0
+) -> None:
     s = store_mod.open_store(state_dir, create=True)
     assert s is not None
     with s, s.write():
@@ -298,7 +409,7 @@ def _bulk(state_dir: Path, n: int, *, policy: str = "gone") -> None:
             "INSERT INTO decisions(id, time, policy, scope, fingerprint, state, decision, reason,"
             " declared_json, checks_json, actor) VALUES(?, ?, ?, '*', ?, 'shadow', 'allow', 'r',"
             " '{}', '[]', 'auto:unknown')",
-            [(f"gd-{i:012d}", MID, policy, FP) for i in range(n)],
+            [(f"gd-{i:012d}", MID, policy, fingerprint) for i in range(start, start + n)],
         )
 
 
@@ -326,28 +437,51 @@ def test_deletion_runs_in_batches_of_at_most_500_rows(
     assert count(state_dir, "decisions") == 0
 
 
-def test_sixteen_concurrent_recorders_never_wait_longer_than_record_reserve(
+def test_the_batch_scan_never_runs_inside_a_write_transaction(
     capsys: pytest.CaptureFixture[str],
     state_dir: Path,
     cfg: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # the real pause between batches, not the test clock's no-op
-    monkeypatch.setattr(prune, "default_env", lambda: prune.Env(now=lambda: NOW))
-    _bulk(state_dir, 6000)
+    good = current_fp(cfg)
+    _bulk(state_dir, 1200, policy="p", fingerprint=good)  # kept: current
+    _bulk(state_dir, 1230, policy="p", start=5000)  # stale: deleted
+    scans: list[bool] = []
+    real = Store.query
+
+    def spy(self: Store, sql: str, args: tuple[object, ...] | list[object] = ()) -> list[tuple]:
+        if sql.startswith("SELECT id, time FROM decisions"):
+            scans.append(self.con.in_transaction)
+        return real(self, sql, args)
+
+    monkeypatch.setattr(Store, "query", spy)
+    code, doc, _ = prune_run(capsys, cfg, "--older-than", "1d")
+    assert code == 0 and doc["deleted"]["decisions"] == 1230 and doc["kept_current"] == 1200
+    assert len(scans) == 3  # 500, 500, 230: the short read ends the group, no empty scan
+    assert scans == [False, False, False]
+    assert count(state_dir, "decisions") == 1200
+
+
+def test_sixteen_concurrent_recorders_are_never_starved_while_prune_runs(
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    cfg: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good = current_fp(cfg)
+    _bulk(state_dir, 4000, policy="p", fingerprint=good)  # a large kept-current history
+    _bulk(state_dir, 3000, policy="p", start=10_000)  # stale rows to delete
     reserve = 2.0  # defaults.record_reserve
-    waits: list[float] = []
     failures: list[str] = []
     stop = threading.Event()
+    writes = [0] * 16
+    first_write = [threading.Event() for _ in range(16)]
 
     def recorder(k: int) -> None:
         s = store_mod.open_store(state_dir, create=True, busy_timeout=reserve)
         assert s is not None
-        n = 0
         try:
             while not stop.is_set():
-                n += 1
-                started = time.monotonic()
                 try:
                     with s.write():
                         s.con.execute(
@@ -355,25 +489,44 @@ def test_sixteen_concurrent_recorders_never_wait_longer_than_record_reserve(
                             " actor_kind) VALUES('gd-x', ?, 'agree', 'auto', 'auto:u', 'auto')",
                             (RECENT,),
                         )
+                    writes[k] += 1
+                    first_write[k].set()
                 except Exception as exc:  # noqa: BLE001
                     failures.append(type(exc).__name__)
-                waits.append(time.monotonic() - started)
                 time.sleep(0.01)
         finally:
             s.close()
 
+    at_start: list[int] = []
+
+    def pause(seconds: float) -> None:
+        # the first pause is the first gap between batches: prune is running, and every
+        # recorder must complete a write in that gap, which proves the lock is not hoarded
+        if not at_start:
+            at_start.extend(writes)
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline and any(writes[k] <= at_start[k] for k in range(16)):
+                time.sleep(0.01)
+        else:
+            time.sleep(seconds)
+
+    monkeypatch.setattr(prune, "default_env", lambda: prune.Env(now=lambda: NOW, pause=pause))
     threads = [threading.Thread(target=recorder, args=(k,)) for k in range(16)]
     for t in threads:
         t.start()
     try:
+        for e in first_write:  # prune starts only after every recorder has written once
+            assert e.wait(timeout=120)
         code, out, _ = run(capsys, ["prune", "--json", "--config", cfg, "--older-than", "1d"])
     finally:
         stop.set()
         for t in threads:
             t.join(timeout=60)
-    assert code == 0 and json.loads(out)["deleted"]["decisions"] == 6000
-    assert failures == [] and waits
-    assert max(waits) <= reserve
+    assert code == 0, out
+    doc = json.loads(out)
+    assert doc["deleted"]["decisions"] == 3000 and doc["kept_current"] == 4000
+    assert failures == []
+    assert at_start and all(writes[k] > at_start[k] for k in range(16))
 
 
 # --- hostile input ---------------------------------------------------------------------------
@@ -409,6 +562,14 @@ def test_a_bad_age_exits_2_without_echoing_it(
     assert CANARY not in out + err and "\x1b" not in out + err
     assert "‮" not in out + err and len(out + err) < 600
     assert count(state_dir, "decisions") == 1  # nothing was deleted
+
+
+def test_a_too_large_age_names_the_flag_in_fixed_text(
+    capsys: pytest.CaptureFixture[str], state_dir: Path, cfg: str
+) -> None:
+    code, out, err = run(capsys, ["prune", "--json", "--config", cfg, "--older-than", "999999999d"])
+    assert code == 2, (out, err)
+    assert "invalid --older-than: too large" in out + err
 
 
 def test_a_very_large_but_valid_age_deletes_no_decisions(

@@ -304,6 +304,28 @@ def definition(
     return result
 
 
+def has_unreadable(defined: dict[str, Any]) -> bool:
+    """True when a hashed file of ``defined`` (from ``definition``) hit the ``unreadable`` marker.
+
+    Looks only at the fields ``definition`` fills from file reads (script ``argv_files``, agent
+    ``instruction_sha256``, ``skill_files`` and the profile ``sha256``), never at configured
+    values: a policy, argv or rule value spelled ``unreadable`` is not the marker.
+    """
+    for check in defined["checks"]:
+        if check["type"] == "script":
+            if UNREADABLE in check["argv_files"]:
+                return True
+        elif check["type"] == "agent":
+            hashes = [
+                check["instruction_sha256"],
+                check["permission_profile"]["sha256"],
+                *check["skill_files"].values(),
+            ]
+            if UNREADABLE in hashes:
+                return True
+    return False
+
+
 def fingerprint_of(defined: dict[str, Any]) -> str:
     """``sha256:`` plus the SHA-256 of the canonical JSON of an effective ``definition``."""
     text = canonical_input(defined)
