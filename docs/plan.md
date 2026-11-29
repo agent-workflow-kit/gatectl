@@ -40,56 +40,56 @@ This plan implements [interface.md](interface.md) and [design.md](design.md). Th
 **Goal**: A package that parses every command, prints help and `--version`, writes audit and log lines, and has the fakes and golden-file harness.
 **Success Criteria**: `gatectl --version` and `--help` work; `gateway.py` is the only module that spawns processes (a test enforces it); the fake `claude-session` runs each scenario; schema validation of sample outputs runs in tests; audit and log records are written with fixed-width UTC timestamps and sanitized text.
 **Tests**: gateway substitution; import-boundary test; audit and log schema tests; timestamp and sanitizer unit tests; decision-id generation and prefix parsing.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 1: Policies, config and validation (0.1)
 
 **Goal**: Load config and drop-ins, validate shared structure and each policy separately, resolve per-repo overrides, compute fingerprints, and answer `validate`, `policies` (static view) and `check --dry-run`.
 **Success Criteria**: an invalid policy fails only its own `check` (the others get `config_problem`); a shared-structure error fails `check`, `reconcile`, `prune`, `cron` and `set ... enforced`, while the kill switch, `outcome` and the read-only commands carry on with defaults and a `config_problem` warning; the fingerprint is stable, ignores timeouts and state, and changes with any covered file or text; every problem code and warning code in the interface is produced by a test.
 **Tests**: config schema golden tests; per-part validation matrix; fingerprint property tests (including unreadable files and a changed skill file); `validate` problem-code table; dry-run plan goldens.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 2: Store and state (0.2)
 
 **Goal**: The SQLite store with additive migrations, the state rows with their fingerprints and revisions, and the commands that only read and set state: `set`, `policies`, `show`, `decisions`, `export`.
 **Success Criteria**: `set enforced` is refused without a human actor; `set --all` writes every scope in one transaction; effective state resolves repo row, then `*` row, then initial state; a missing `state.db` next to a non-empty audit log is refused; a decision's audit line is appended inside its transaction; eight concurrent writers lose and tear nothing.
 **Tests**: migration refusal for a newer schema; concurrency tests with real processes; the six state-pair race test (a `set` committing during a `check`); resume of a removed policy's rows; `decisions` filter goldens.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 3: Deterministic checks and the `check` engine (0.3)
 
 **Goal**: `check` for policies made of script and rule checks, with input validation, `applies_when`, the three states, the deadline, the combination rule and detached post hooks.
 **Success Criteria**: all 13 hostile-script cases from the spike are handled and map to `escalate`; the glob matcher is linear and capped; a rule on a missing, null or mistyped path escalates; an invalid or missing `repo` follows the strictest-state rule (stored rows first, so `set --all off` is honored; a policy without rows uses its initial state); `off` records nothing; a `shadow` failure exits 0 with no `decision_id`; an `enforced` failure exits 1; a false `applies_when` answers `allow` with `not_applicable`, `shadow: false` and `enforced: false` in every state, records nothing and exits 0; a hook cannot hold the caller's stdout.
 **Tests**: process tests (grandchild ignoring SIGTERM, 100 MB output, closed stdout, a check that never reads a 5 MB stdin, early exit, bad UTF-8, duplicate keys, deep nesting, control characters, group kill, lifeline watchdog and the done handshake); strict JSON cases (`1e999`, a lone surrogate, deep nesting, a huge integer, a FIFO input); glob property tests against a reference and the adversarial pattern; short-circuit and guard idioms; the combination rule; the exit-code and stderr-line goldens; a caller that reads stdout to EOF while hooks sleep.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 4: Agent checks and the bundled skill (0.4)
 
 **Goal**: Agent checks through claude-session: the run sequence, slots, the cache, strict artifact validation, cleanup and the probe, plus the bundled plugin.
 **Success Criteria**: every outcome in the agent outcome table maps to its reason against the fake; a usable verdict needs exit 0, outcome `done`, a non-implicit report and a valid, nonce-matching artifact; confidence below the threshold turns an `allow` into `escalate` and never loosens anything else; a cache hit needs no slot; `forget` runs on every path that allocated a session; a hung `exec` and `stop` end the check within its deadline plus 20 s plus `record_reserve` as `escalate`/`timeout`, and every `stop` carries `--grace 2s`; the permission-profile file equals a pinned copy of claude-session's built-in `review` profile (a drift test).
 **Tests**: the fake's full scenario list; slot lease tests with dead holders; cache key tests (volatile `input.ignore` fields, scope, fingerprint file hashes); the nonce and fence tests including `</untrusted` neutralizing in any case; a SIGKILL of gatectl during a run followed by `reconcile`; `validate --probe` against the fake. `live`: the sandboxed round trip, the injection input, three parallel runs, a changed `SKILL.md` changing the fingerprint.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 5: Outcomes and track records (0.5)
 
 **Goal**: `outcome`, the effective-outcome rule, the automatic drop, `stats` and the recommendation.
 **Success Criteria**: only a human `agree` counts and any `disagree` counts; a later human outcome supersedes a `disagree`; a miss on an enforced `allow` writes a `shadow` row for that decision's scope only and only while that enforcement is still current; cases count once per object; the Clopper-Pearson bound matches the golden table (59 clean cases recommend, 58 do not, at 5% and 95%); `post-outcome` and `post-state-change` fire after the commit.
 **Tests**: effective-outcome property tests (including `human agree`, `auto disagree`, `human agree` ending `agree`); the automatic drop with re-enforcement races; case-key tests (a null `object_id` hashes the input without its `input.ignore` keys); bound goldens; `--since` and `current` behavior; the `set` hint logic.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 6: Operations (0.6)
 
 **Goal**: `reconcile`, `prune`, `cron install|uninstall`, signal handling and the maintenance leases.
 **Success Criteria**: `reconcile` frees dead slots, removes `tmp/*` directories whose `owner` file names a dead process (no readable `owner`: after 10 minutes; removal never follows links or crosses mounts and deletes `owner` last) and stops and forgets orphaned `gate-check` sessions found by label without touching a running check; `prune` never deletes current-fingerprint decisions and expires cache rows; the cron block is exactly the one `awkit cron install` writes; SIGTERM, SIGINT and SIGHUP stop what gatectl started and exit 128 plus the signal.
 **Tests**: reconcile and prune against fixtures; cron block goldens and idempotent replace; signal tests during a script check and during an agent run; a full-disk and a read-only-filesystem case for the fail-open and fail-closed rules.
-**Status**: Not Started
+**Status**: Complete
 
 ## Stage 7: Live suite, macOS and release readiness (0.7)
 
 **Goal**: The `live` suite complete on Linux and WSL, a macOS run of everything, and the docs ready for 1.0.
 **Success Criteria**: every behavior in the live verification table has a `live` or process test; the macOS checklist is done (Seatbelt sandbox, process start time for slot liveness, the watchdog handshake, true same-second parallel launches); the README quick start is verified end to end.
 **Tests**: the `live` suite; the macOS checklist; install from a clean machine with claude-session and the sandbox prerequisites.
-**Status**: Not Started
+**Status**: In Progress (waiting on the human live and macOS runs, #36 and #37)
 
 ## Version roadmap
 
