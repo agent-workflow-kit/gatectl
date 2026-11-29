@@ -29,8 +29,7 @@ COMMAND_OF = {
     # validate is real (#10): see test_validate_prints_its_golden_files_byte_for_byte
     # reconcile is real (#32): see tests/test_reconcile_sessions.py::test_the_golden_output_...
     # prune is real (#33): see tests/test_prune.py::test_the_golden_output_is_printed_byte_for_byte
-    # todo(#34): replace the stub with the real cron output
-    "cron": "cron",
+    # cron is real (#34): see tests/test_cron_process.py::test_the_golden_dry_run_is_printed_...
 }
 
 

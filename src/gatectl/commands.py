@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from gatectl import (
+    cron,
     decisions,
     engine,
     export,
@@ -129,9 +130,9 @@ SPECS: tuple[CommandSpec, ...] = (
 )
 
 # Command name -> handler. A command with no entry fails with "command not implemented".
-# TODO(#34): the implementing issue registers its handler here, one line per command.
 HANDLERS: dict[str, Handler] = {
     "check": engine.handle,
+    "cron": cron.handle,
     "decisions": decisions.handle_decisions,
     "export": export.handle,
     "outcome": outcomecmd.handle,
