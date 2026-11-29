@@ -81,7 +81,7 @@ gatectl cron install|uninstall [--dry-run]
 gatectl --version
 ```
 
-`check` prints one JSON object on stdout. Exit codes: 0 allow (or any result in `shadow` or `off`), 11 deny, 13 escalate, 12 operation failed (`validate --probe`), 20 refused, 21 ambiguous id, 1 internal error, 2 usage error. Exit 128+n means a handled signal stopped the command (SIGTERM 143, SIGINT 130, SIGHUP 129): `check` and `validate --probe` record no decision then, so a hook caller counts it as a veto. Setting `enforced` is a human action; `gatectl set <policy> off --all` is the kill switch, `set <policy> off|shadow --all` writes every stored scope, but its text output prints only the `*` scope line; `--json` lists every changed scope in `scopes_changed`. and `shadow` and `off` disable veto gates, so watch `post-state-change`. The full rules are in [docs/interface.md](docs/interface.md#commands).
+`check` prints one JSON object on stdout. Exit codes: 0 allow (or any result in `shadow` or `off`), 11 deny, 13 escalate, 12 operation failed (`validate --probe`), 20 refused, 21 ambiguous id, 1 internal error, 2 usage error. Exit 128+n means a handled signal stopped the command (SIGTERM 143, SIGINT 130, SIGHUP 129): `check` and `validate --probe` record no decision then, so a hook caller counts it as a veto. Setting `enforced` is a human action. `gatectl set <policy> off --all` is the kill switch. `set <policy> off|shadow --all` writes every stored scope, but its text output prints only the `*` scope line; `--json` lists every changed scope in `scopes_changed`. `shadow` and `off` disable veto gates, so watch `post-state-change`. The full rules are in [docs/interface.md](docs/interface.md#commands).
 
 ## Using it as a hook
 
