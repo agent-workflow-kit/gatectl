@@ -12,6 +12,7 @@ import json
 import os
 import pickle
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -29,6 +30,7 @@ from gatectl.gateway import (
     SubprocessGateway,
     read_capped,
 )
+from tests.proc_util import Tracker
 
 PY = sys.executable
 
@@ -586,3 +588,190 @@ def test_spec_rejects_non_bool_new_session_and_pickles() -> None:
     )
     assert pickle.loads(pickle.dumps(s)) == s
     assert hash(s) == hash(pickle.loads(pickle.dumps(s)))
+
+
+# --- gated start: a pid now, the program only after ``release`` ------------------------------
+
+PROBE = (
+    "import json, os, sys\n"
+    "print(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ),"
+    " 'fds': sorted(int(n) for n in os.listdir('/proc/self/fd'))}))\n"
+)
+
+
+def gated(argv: tuple[str, ...], **kw: object) -> ChildSpec:
+    return spec(argv, own_group=True, gated=True, **kw)
+
+
+def test_a_gated_child_runs_nothing_until_released(tmp_path: Path) -> None:
+    ran = tmp_path / "ran"
+    code = "import sys; open(sys.argv[1], 'w').close()"
+    with started(SubprocessGateway(), gated(py(code, str(ran)), stdout=Stdio.DEVNULL)) as child:
+        assert child.pid > 0 and child.poll() is None
+        assert not ran.exists()
+        child.release()
+        assert child.wait(timeout=30) == 0
+    assert ran.exists()
+
+
+def test_a_gated_child_whose_caller_never_releases_ends_without_running(tmp_path: Path) -> None:
+    ran = tmp_path / "ran"
+    code = "import sys; open(sys.argv[1], 'w').close()"
+    child = SubprocessGateway().start(gated(py(code, str(ran)), stdout=Stdio.DEVNULL))
+    try:
+        # What the death of the caller does to the gate: its write end closes unwritten.
+        child._close_gate()  # type: ignore[attr-defined]
+        assert child.wait(timeout=30) == 1
+    finally:
+        if child.poll() is None:
+            child.signal_group(signal.SIGKILL)
+            child.wait(timeout=10)
+    assert not ran.exists()
+
+
+def test_release_twice_is_harmless_and_release_on_an_ungated_child_is_a_no_op() -> None:
+    with started(SubprocessGateway(), spec(py("print(1)"))) as plain:
+        plain.release()
+        assert output(plain) == b"1\n"
+    with started(SubprocessGateway(), gated(py("print(2)"))) as child:
+        child.release()
+        child.release()
+        assert output(child) == b"2\n"
+
+
+def probe(env: dict[str, str], gate: bool) -> dict[str, object]:
+    """What PROBE reports for one start (the probe is Python, so it applies its own locale
+    coercion either way: the gated start must match the direct one, not the bare ``env``)."""
+    s = spec(py(PROBE, "a b", "", "-x"), own_group=True, gated=gate, env=env, cwd="/")
+    with started(SubprocessGateway(), s) as c:
+        c.release()
+        return json.loads(output(c))  # type: ignore[no-any-return]
+
+
+def test_a_gated_child_sees_what_a_direct_one_would() -> None:
+    env = {"PATH": "/usr/bin:/bin", "A": "x y"}
+    seen, direct = probe(env, True), probe(env, False)
+    assert seen["argv"] == ["a b", "", "-x"]
+    assert seen == direct  # the same env and the same open descriptors
+
+
+def test_a_gated_child_does_not_inherit_the_gates_ignored_signals() -> None:
+    # Python ignores SIGPIPE and SIGXFSZ; the gate must put them back before the exec. A shell
+    # shows the ignored-signal mask it got.
+    def ignored(gate: bool) -> bytes:
+        argv = ("/bin/sh", "-c", "grep SigIgn /proc/$$/status")
+        with started(SubprocessGateway(), spec(argv, own_group=True, gated=gate, env={})) as c:
+            c.release()
+            return output(c)
+
+    assert ignored(True) == ignored(False)
+
+
+def test_a_gated_child_does_not_leak_the_gate_start_state_into_the_env() -> None:
+    # A shell prints its environment without applying any locale coercion of its own.
+    code = "/usr/bin/env"
+    for env in ({}, {"LC_CTYPE": "en_US.UTF-8"}, {"LC_CTYPE": ""}):
+        with started(SubprocessGateway(), gated((code,), env=env)) as c:
+            c.release()
+            lines = output(c).decode().splitlines()
+        assert sorted(lines) == sorted(f"{k}={v}" for k, v in env.items())
+
+
+def test_release_reports_a_program_that_cannot_be_executed(tmp_path: Path) -> None:
+    missing = str(tmp_path / "nope")
+    with started(SubprocessGateway(), gated((missing, "a"), stdout=Stdio.DEVNULL)) as child:
+        with pytest.raises(OSError) as err:
+            child.release()
+        assert err.value.errno == 2 and err.value.filename == missing
+        assert child.wait(timeout=30) == 127
+
+
+def test_gated_must_be_a_bool_and_survives_pickling() -> None:
+    with pytest.raises(ValueError, match="gated"):
+        ChildSpec(("x",), stdin=Stdio.DEVNULL, stdout=Stdio.DEVNULL, stderr=Stdio.DEVNULL,
+                  gated=1)  # type: ignore[arg-type]  # fmt: skip
+    s = gated(("x",))
+    assert pickle.loads(pickle.dumps(s)).gated is True
+    assert s != spec(("x",), own_group=True)
+
+
+def test_a_gated_child_holds_no_descriptor_but_the_standard_three() -> None:
+    # Not Python: a Python program may hold descriptors of its own (3.12 keeps one open).
+    argv = ("/bin/sh", "-c", "ls /proc/$$/fd")
+    with started(SubprocessGateway(), spec(argv, own_group=True, gated=True, env={})) as c:
+        c.release()
+        assert output(c).split() == [b"0", b"1", b"2"]
+
+
+def test_a_slow_exec_failure_after_the_release_bound_is_still_exit_127(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    # The gate is stopped, so ``release`` cannot learn the exec result within its bound: it must
+    # return, and keep the status pipe open so the later failure is reported by the gate (127),
+    # not by a SIGPIPE (-13). Nothing here sleeps: the stop and continue are explicit.
+    missing = str(tmp_path / "nope")
+    child = tracker.gateway().start(gated((missing, "a"), stdout=Stdio.DEVNULL))
+    os.kill(child.pid, signal.SIGSTOP)
+    status_fd = child._status  # type: ignore[attr-defined]
+    assert status_fd is not None
+    child.release(0.05)  # returns although the exec result is not known
+    os.kill(child.pid, signal.SIGCONT)
+    assert child.wait(timeout=30) == 127
+    assert child._status is None  # type: ignore[attr-defined]
+    with pytest.raises(OSError):
+        os.fstat(status_fd)  # the status read end was closed, not leaked
+
+
+def test_a_gated_start_survives_a_closed_descriptor_0(tmp_path: Path) -> None:
+    # With fd 0 closed, ``os.pipe`` hands out 0: the child-side ends must still reach the gate.
+    ran = tmp_path / "ran"
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    helper = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {src!r})\n"
+        "from gatectl.gateway import ChildSpec, Stdio, SubprocessGateway\n"
+        "os.close(0)\n"
+        "code = 'import sys; open(sys.argv[1], \"w\").close()'\n"
+        "spec = ChildSpec((sys.executable, '-c', code, sys.argv[1]), stdin=Stdio.DEVNULL,\n"
+        "                 stdout=Stdio.DEVNULL, stderr=Stdio.DEVNULL, own_group=True, gated=True)\n"
+        "child = SubprocessGateway().start(spec)\n"
+        "child.release()\n"
+        "sys.exit(child.wait(timeout=60))\n"
+    )
+    done = subprocess.run(
+        [PY, "-I", "-c", helper, str(ran)],
+        capture_output=True,
+        timeout=120,
+        check=False,
+        env={"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path)},
+    )
+    assert done.returncode == 0, done.stderr
+    assert ran.exists()
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_a_failed_move_above_stdio_leaks_no_gate_pipe_end(
+    monkeypatch: pytest.MonkeyPatch, failing_call: int
+) -> None:
+    import errno
+
+    from gatectl import gateway
+
+    real = gateway._move_above_stdio
+    calls = 0
+
+    def flaky(fd: int) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == failing_call:
+            os.close(fd)  # as the real one does, whether or not the dup succeeds
+            raise OSError(errno.EMFILE, "too many open files")
+        return real(fd)
+
+    monkeypatch.setattr(gateway, "_move_above_stdio", flaky)
+    before = sorted(os.listdir("/proc/self/fd"))
+    with pytest.raises(OSError) as info:
+        SubprocessGateway().start(gated(py("pass")))
+    assert info.value.errno == errno.EMFILE
+    assert calls == failing_call
+    assert sorted(os.listdir("/proc/self/fd")) == before
