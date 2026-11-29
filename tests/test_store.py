@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import time
+import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -1205,7 +1206,7 @@ def _age(path: Path, seconds: float = 10.0) -> None:
 
 def _record_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     sleeps: list[float] = []
-    monkeypatch.setattr(store.time, "sleep", sleeps.append)
+    monkeypatch.setattr(store, "_sleep", sleeps.append)
     return sleeps
 
 
@@ -1218,8 +1219,11 @@ def test_a_same_size_rewrite_in_the_same_tick_is_not_refused(
     s.close()
     path = sdir / "state.db"
     whole = path.read_bytes()
+    # whatever the load, the file always counts as freshly written
+    monkeypatch.setattr(store, "_PEEK_QUIET", 3600.0)
     with open(path, "r+b") as fh:
         fh.write(bytes(100))  # the header is not there yet; the size is already final
+    os.utime(path)  # mtime is now, before the first look
     calls: list[int] = []
 
     def writer_finishes() -> None:
@@ -1294,7 +1298,11 @@ def test_a_file_that_keeps_changing_is_refused_at_the_deadline(
             fh.write(b"x")  # a new size every time
 
     monkeypatch.setattr(store, "_peek_settle", writer_keeps_writing)
-    monkeypatch.setattr(store, "_BUSY_WAIT", 0.05)
+    ticks = iter(x * 0.5 for x in range(10_000))  # a fake clock: half a second per reading
+    fake_time = types.SimpleNamespace(
+        monotonic=lambda: next(ticks), time_ns=time.time_ns, sleep=time.sleep
+    )
+    monkeypatch.setattr(store, "time", fake_time)
     sleeps = _record_sleeps(monkeypatch)
     with pytest.raises(InternalError) as info:
         store.open_store(sdir, create=create)

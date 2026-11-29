@@ -59,6 +59,7 @@ _SQLITE_BUSY = (5, 6, 15)  # SQLITE_BUSY, SQLITE_LOCKED, SQLITE_PROTOCOL (WAL lo
 _SQLITE_ERROR = 1
 _SQLITE_NOTADB = 26
 _BUSY_WAIT = 2.0  # total bound of the short retries of a busy-class read error
+_sleep = time.sleep  # seam: the retry pause of _peek, patched by tests
 _PEEK_QUIET = 0.05  # a file written in the last 50 ms may still be mid-write (mtime ticks ~4 ms)
 _SIDECARS = ("-wal", "-shm", "-journal")
 
@@ -474,7 +475,7 @@ def _peek(path: Path) -> int | None | bool:
         if _signature(path) == before and not _unsettled(path):
             break
         attempt += 1
-        time.sleep(min(0.005 * attempt, 0.05))
+        _sleep(min(0.005 * attempt, 0.05))
     if is_not_a_database(error):
         return False  # "not a database" (bad header): no schema_version row
     raise _translate(error) from None
