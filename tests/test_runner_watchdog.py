@@ -74,6 +74,22 @@ def test_sigkill_of_gatectl_during_a_check_kills_the_checks_group(
     assert tracker.wait_dead(wd, 30), "the watchdog outlived its work"
 
 
+def test_sigkill_between_the_checks_start_and_its_registration_leaves_no_check(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    # The driver kills itself at ``spawned``: the check is started, the watchdog has not been
+    # told its group. The check must never run (or must die with the caller), however it is
+    # arranged; nothing here waits on a timer to make the window.
+    start_driver(tracker, tmp_path, "spawned", "sleep")
+    wait_for(tmp_path / "phase.spawned")
+    check = learn(tracker, tmp_path, "check.pid", str(tmp_path).encode())
+    wd = learn(tracker, tmp_path, "watchdog.pid", WD_MARKER)
+    ack(tmp_path)
+    assert tracker.wait_dead(check, 30), "the check outlived a caller killed before registration"
+    assert tracker.wait_dead(wd, 30)
+    assert not (tmp_path / "leader").exists() and not (tmp_path / "gc").exists()
+
+
 def test_sigkill_between_the_sweep_and_done_still_kills_the_group(
     tracker: Tracker, tmp_path: Path
 ) -> None:
@@ -135,7 +151,7 @@ def test_phases_come_in_the_documented_order(tracker: Tracker) -> None:
         RunSpec(argv=(PY, "-c", "pass"), env={}, cwd="/", timeout=10.0),
         on_phase=lambda phase, c, w: seen.append(phase),
     )
-    assert seen == ["started", "swept", "done_sent", "reaped"]
+    assert seen == ["spawned", "started", "swept", "done_sent", "reaped"]
 
 
 def test_done_is_sent_before_the_leader_is_reaped(tracker: Tracker) -> None:

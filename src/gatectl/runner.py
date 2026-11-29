@@ -188,7 +188,8 @@ def run_process(
 
     ``cancel`` is polled every tick; when it returns true the kill sequence runs and the
     result is ``cancelled``. ``on_phase(phase, check_pid, watchdog_pid)`` is a test seam called
-    at ``started``, ``swept``, ``done_sent`` and ``reaped``.
+    at ``spawned`` (started, not yet registered), ``started``, ``swept``, ``done_sent`` and
+    ``reaped``.
     """
     return _Run(gw, spec, cancel, on_phase).run()
 
@@ -250,6 +251,7 @@ class _Run:
             own_group=True,
             cwd=spec.cwd,
             env=spec.env,
+            gated=True,  # runs nothing until its group is registered with the watchdog
         )
         # Everything from here on is inside one try, so the group and the watchdog are always
         # ended, even by a ``BaseException`` (an interrupt) right after the child started.
@@ -261,10 +263,19 @@ class _Run:
                 self.missing = missing
                 self.not_started = not missing
                 return
+            self._phase("spawned")
             try:
                 self._register()
             except _NoLifeline:
                 return  # the finally below kills and reaps the child that just started
+            try:
+                self.child.release(max(0.0, self.t0 + spec.timeout - time.monotonic()))
+            except OSError as e:
+                if e.filename == spec.argv[0]:  # the program could not be executed
+                    self.missing = e.errno in _MISSING_ERRNOS
+                    self.not_started = not self.missing
+                    return
+                # Otherwise it already ended: the loop and the teardown reap it as any early exit.
             self._phase("started")
             self._loop()
         finally:
@@ -278,9 +289,10 @@ class _Run:
     def _register(self) -> None:
         """Tell the watchdog the check's group; no lifeline means the check is killed at once.
 
-        The check is already running when this is called, so a check with no lifeline may have
-        executed for a few microseconds before it is killed and reaped: it is "not started" as
-        a verdict, not as a guarantee that nothing ran.
+        The check is gated (``ChildSpec.gated``): it exists but has not run its program, and is
+        released only after this returns. A caller killed before then leaves a child that ends
+        unrun (its gate reads EOF), and one killed after leaves the group to the watchdog. A
+        check with no lifeline is therefore killed without ever having run.
         """
         assert self.child is not None and self.wd is not None and self.wd.stdin is not None
         start = procinfo.start_time(self.child.pid)
