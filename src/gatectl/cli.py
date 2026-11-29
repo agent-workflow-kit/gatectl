@@ -7,13 +7,14 @@ import errno
 import json
 import os
 import re
+import signal
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from typing import Any, NoReturn
 
-from gatectl import PROCESS_STARTED, __version__, commands, errors, ids, scope
+from gatectl import PROCESS_STARTED, __version__, commands, errors, ids, scope, signals
 from gatectl.commands import CommandSpec, Context, Result
 from gatectl.sanitize import sanitize
 
@@ -102,6 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
         spec.add_arguments(child)
         _add_global_flags(child, top=False)
     return parser
+
+
+def _stderr_is_tty() -> bool:
+    try:
+        return sys.stderr is not None and sys.stderr.isatty()
+    except (OSError, ValueError):
+        return False
 
 
 def _stdin_is_tty() -> bool:
@@ -296,17 +304,27 @@ def main(argv: list[str] | None = None) -> int:
     policy = getattr(ns, "policy", None) if is_check else None
     if not (isinstance(policy, str) and ids.is_policy_name(policy)):
         policy = None
-    try:
-        ctx = _context(ns, started)
-        result = commands.dispatch(ctx)
-        code = _emit(result, json_mode=ctx.json or is_check)
-        if result.detach and real_process:
-            _detach_descriptors()
-        if result.after_detach is not None:
-            _after_detach(result.after_detach)
-        return code
-    except Exception as exc:  # the envelope hides the text of anything that is not ours
-        return _error_exit(exc, json_mode=ns.json, is_check=is_check, policy=policy)
+    # Traps the command installs stay in place until this block ends (signals.holding), so a
+    # signal after the answer exists changes neither the output nor the exit code.
+    with signals.holding():
+        try:
+            ctx = _context(ns, started)
+            result = commands.dispatch(ctx)
+            code = _emit(result, json_mode=ctx.json or is_check)
+            if result.detach and real_process:
+                _detach_descriptors()
+            if result.after_detach is not None:
+                _after_detach(result.after_detach)
+            return code
+        except signals.Terminated as stop:  # SIGTERM, SIGINT or SIGHUP: no decision, no JSON
+            if not ns.quiet and _stderr_is_tty():  # human text on stderr only on a TTY
+                name = signals.name_of(stop.signum)
+                _write(sys.stderr, _stderr_line(f"gatectl: terminated by {name}"))
+            return stop.exit_code
+        except KeyboardInterrupt:  # SIGINT before anything was started (the traps come later)
+            return 128 + int(signal.SIGINT)
+        except Exception as exc:  # the envelope hides the text of anything that is not ours
+            return _error_exit(exc, json_mode=ns.json, is_check=is_check, policy=policy)
 
 
 def _stdout_failed(exc: Exception) -> bool:

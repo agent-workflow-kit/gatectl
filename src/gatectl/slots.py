@@ -285,6 +285,7 @@ def wait_for_slot(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     now: Callable[[], datetime] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> Slot | None:
     """Poll for a slot (Deadline, step 3). ``None`` means busy: the launch window ``L`` fell
     below ``min_start_budget`` (or ``max_wait`` elapsed) with every slot still live."""
@@ -302,6 +303,8 @@ def wait_for_slot(
             slot = None  # the write lock is held by someone else: no slot yet, keep polling
         if slot is not None:
             return slot
+        if cancel is not None and cancel():
+            return None  # the caller notices its own cancel
         slack = launch_window() - min_start_budget
         if slack < 0 or monotonic() - started >= max_wait:
             return None

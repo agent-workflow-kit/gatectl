@@ -192,6 +192,9 @@ class SessionResult:
     exit_code: int | None = None
     end_reason: str | None = None
     sandbox_active: bool | None = None
+    # A cancel (SIGTERM, SIGINT or SIGHUP) arrived during the run; the clean-up has run. The
+    # judgement is then an ordinary escalation the caller must not record.
+    cancelled: bool = False
 
 
 class _Fail(Exception):
@@ -332,7 +335,9 @@ class _Session:
 
     def _start(self) -> int:
         self.allocated = True
-        result = self._call(start_argv(self.launch), timeout=self.limits.call_timeout)
+        result = self._call(
+            start_argv(self.launch), timeout=self.limits.call_timeout, cancel=self.cancel
+        )
         if result.status == "tool_missing":
             raise _Fail(agentjudge.escalate("tool_missing", "claude-session not found"))
         body = None if result.stdout_truncated else parse_object(result.stdout)
@@ -415,6 +420,7 @@ class _Session:
             ["status", self.csession_id, "--json"],
             timeout=self.limits.call_timeout,
             cap=_STATUS_CAP,
+            cancel=self.cancel,
         )
         body = (
             None if not self._ok(result) or result.stdout_truncated else parse_object(result.stdout)
@@ -665,10 +671,14 @@ def run_session(
         judgement = agentjudge.escalate("check_error", "agent run failed")
     finally:
         session.finish()
+    # Read after the clean-up: a signal that arrived at any point of the run counts. The clean-up
+    # calls themselves never take ``cancel``, so a second signal cannot cut them short.
+    cancelled = cancel is not None and cancel()
     return SessionResult(
         judgement,
         tuple(dict.fromkeys(session.warnings)),
         session.exit_code,
         session.end_reason,
         session.sandbox_active,
+        cancelled,
     )
