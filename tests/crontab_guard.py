@@ -7,7 +7,8 @@ Two layers, both installed for every test by the autouse fixture in ``tests/conf
    (exit 97) when that variable is missing.
 2. ``SubprocessGateway.start`` (the only door gatectl has to a child process) refuses any spec
    that names ``crontab`` (as the program, any other argv element such as ``env crontab``, or a
-   word of a ``sh -c`` string) and does not resolve, through the PATH the child would get (the
+   word of a ``sh -c`` string) and either carries a ``PATH=`` assignment or does not resolve,
+   through the PATH the child would get (the
    default path when it has none; empty and relative entries dropped), to the file in
    ``tests/fakecrontab``. The refusal raises ``RealCrontabTouched``, a
    ``BaseException`` that no ``except Exception`` in the code under test can swallow, and the
@@ -40,6 +41,12 @@ class RealCrontabTouched(BaseException):
 _TOKEN = re.compile(r"(?<![\w.+-])((?:[\w./+-]*/)?crontab)(?![\w.+-])")
 
 
+# A ``PATH=value`` assignment: a whole argv element (``env PATH=/x crontab``) or a word of a shell
+# string (``PATH=/x crontab -l``). It can redirect the lookup of ``crontab`` away from the PATH the
+# guard checked, so a spec that names crontab and carries one is refused outright.
+_PATH_ASSIGNMENT = re.compile(r"(?<![\w.+-])PATH=")
+
+
 def _search_dirs(env: Mapping[str, str] | None) -> list[str]:
     """The directories Popen would search: the child's PATH (``os.defpath`` when it has none),
     without the empty and relative entries."""
@@ -66,6 +73,9 @@ def _resolves_to_fake(token: str, env: Mapping[str, str] | None) -> bool:
 def is_fake(spec: ChildSpec) -> bool:
     """True when ``spec`` names no ``crontab`` anywhere (any argv element, or a word of a shell
     string), or every one it names resolves to the fake."""
+    names_crontab = any(_TOKEN.search(element) for element in spec.argv)
+    if names_crontab and any(_PATH_ASSIGNMENT.search(element) for element in spec.argv):
+        return False
     for element in spec.argv:
         for token in _TOKEN.findall(element):
             if not _resolves_to_fake(token, spec.env):

@@ -137,6 +137,12 @@ def test_uninstall_removes_only_the_block() -> None:
     }
 
 
+def test_uninstall_keeps_the_newline_before_an_unterminated_block() -> None:
+    fake = FakeCrontab(b"a\n# gatectl managed\nPATH=/x\n# gatectl managed end")
+    run(fake, "uninstall")
+    assert fake.table() == b"a\n"
+
+
 def test_uninstall_of_a_block_alone_leaves_an_empty_table() -> None:
     fake = FakeCrontab(BLOCK.encode())
     run(fake, "uninstall")

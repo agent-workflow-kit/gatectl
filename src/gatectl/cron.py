@@ -175,6 +175,8 @@ def _uninstall(table: str) -> str:
     if span is None:
         return table
     del lines[span[0] : span[1] + 1]
+    if lines and lines[-1] != "":  # the end marker was the unterminated last line
+        lines.append("")
     return "\n".join(lines)
 
 

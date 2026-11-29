@@ -339,3 +339,46 @@ def test_a_hung_crontab_through_the_real_gateway_is_killed_and_the_table_is_kept
         assert not crontab_only_fake.exists()
     else:
         assert crontab_only_fake.read_bytes() == seed
+
+
+def test_the_guard_refuses_a_crontab_run_with_a_path_assignment(tmp_path: Path) -> None:
+    good = {"PATH": _fake_first(_real_crontab_dir(tmp_path))}
+    for argv in (
+        ("env", "PATH=/x", "crontab", "-l"),
+        ("env", "-i", "PATH=/usr/bin:/bin", "crontab", "-"),
+        ("sh", "-c", "PATH=/x crontab -l"),
+        ("sh", "-c", "echo x; PATH=/x:$PATH crontab -"),
+    ):
+        assert not crontab_guard.is_fake(_guard_spec(argv, good)), argv
+    assert crontab_guard.is_fake(_guard_spec(("env", "FOO=bar", "crontab", "-l"), good))
+    assert crontab_guard.is_fake(_guard_spec(("env", "PATH=/x", "true"), good))
+
+
+def test_a_hung_write_through_the_real_gateway_is_killed_and_the_table_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+    crontab_only_fake: Path,
+    tracker: Tracker,
+) -> None:
+    monkeypatch.setenv("GATECTL_FAKE_CRONTAB_FAIL", "hang-write")
+    crontab_only_fake.write_bytes(b"mine\n")
+    gateway = _WaitsForTheSentinel(crontab_only_fake, tracker)
+    original = gateway.start
+
+    def start(spec: ChildSpec) -> Child:
+        if spec.argv[-1] == "-l":  # the read is not the hang: no sentinel is written for it
+            child = SubprocessGateway().start(spec)
+            tracker.track_child(child.pid)
+            return child
+        return original(spec)
+
+    gateway.start = start  # type: ignore[method-assign]
+    with pytest.raises(FailedError) as info:
+        cron.run(
+            cron_context("install"),
+            cron.Env(gateway=gateway, environ={"HOME": "/home/example"}, timeout=0.5),
+        )
+    assert info.value.exit_code == 12
+    assert "the old table may still be in place" in str(info.value)
+    assert gateway.pid is not None
+    assert tracker.wait_dead(gateway.pid)
+    assert crontab_only_fake.read_bytes() == b"mine\n"
