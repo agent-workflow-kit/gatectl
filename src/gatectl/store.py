@@ -68,6 +68,7 @@ _geteuid = os.geteuid
 def _peek_settle() -> None:
     """Runs after an unlocked peek failed, before the file is looked at again (a seam for tests)."""
 
+
 # Each migration is a version and the statements that bring the schema to it. They are additive
 # only (tests/test_store.py lints this): new tables, new indexes, new columns, new meta rows.
 # Never drop, rename, rewrite or delete anything: an older database must keep every row.
