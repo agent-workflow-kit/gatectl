@@ -650,8 +650,7 @@ def test_a_gated_child_sees_what_a_direct_one_would() -> None:
     env = {"PATH": "/usr/bin:/bin", "A": "x y"}
     seen, direct = probe(env, True), probe(env, False)
     assert seen["argv"] == ["a b", "", "-x"]
-    assert seen == direct  # same env, descriptors and signal dispositions
-    assert len(seen["fds"]) <= 4  # type: ignore[arg-type]  # 0-2 and the probe's /proc listing
+    assert seen == direct  # the same env and the same open descriptors
 
 
 def test_a_gated_child_does_not_inherit_the_gates_ignored_signals() -> None:
@@ -692,3 +691,11 @@ def test_gated_must_be_a_bool_and_survives_pickling() -> None:
     s = gated(("x",))
     assert pickle.loads(pickle.dumps(s)).gated is True
     assert s != spec(("x",), own_group=True)
+
+
+def test_a_gated_child_holds_no_descriptor_but_the_standard_three() -> None:
+    # Not Python: a Python program may hold descriptors of its own (3.12 keeps one open).
+    argv = ("/bin/sh", "-c", "ls /proc/$$/fd")
+    with started(SubprocessGateway(), spec(argv, own_group=True, gated=True, env={})) as c:
+        c.release()
+        assert output(c).split() == [b"0", b"1", b"2"]

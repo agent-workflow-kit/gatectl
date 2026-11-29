@@ -443,12 +443,13 @@ _GO = b"G"
 # WITHOUT running the program, so a caller killed between the start and the registration leaves
 # nothing running.
 #
-# Before the exec it undoes what starting Python changed, so the program sees what a direct start
-# would give it: SIGPIPE and SIGXFSZ back to default (Python ignores both), the gate descriptor
-# closed, and LC_CTYPE as the caller meant it (Python's C-locale coercion sets it in an empty
-# environment; ``<ctype>`` is ``-`` for "was not set" or ``=`` plus the value). The status
-# descriptor is close-on-exec, so it reads as EOF to the caller once the exec succeeded; if the
-# exec fails the child writes the errno to it and exits 127.
+# Before the exec it undoes what starting Python changed, so the program sees what a direct
+# start would give it: SIGPIPE and SIGXFSZ back to default (Python ignores both); every
+# descriptor but the status pipe closed (Python 3.12 leaves one open at startup, a read of a
+# THP setting); and LC_CTYPE as the caller meant it (Python's C-locale coercion sets it in an
+# empty environment; ``<ctype>`` is ``-`` for "was not set" or ``=`` plus the value). The
+# status descriptor is close-on-exec, so it reads as EOF to the caller once the exec succeeded;
+# if the exec fails the child writes the errno to it and exits 127.
 GATE_SOURCE = r"""
 import os, signal, sys
 
@@ -463,6 +464,8 @@ except OSError:
 if go != b"G":
     os._exit(1)
 os.close(fd)
+os.closerange(3, status)
+os.closerange(status + 1, status + 256)
 os.set_inheritable(status, False)
 if ctype == "-":
     os.environ.pop("LC_CTYPE", None)
