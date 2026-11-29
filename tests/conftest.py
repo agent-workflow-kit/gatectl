@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from gatectl.gateway import SubprocessGateway
+from tests import crontab_guard
 from tests.proc_util import Tracker
 
 
@@ -28,3 +31,20 @@ def tracker() -> Iterator[Tracker]:
     yield t
     leaked = t.teardown()
     assert not leaked, f"processes outlived the test (killed by their recorded handle): {leaked}"
+
+
+@pytest.fixture(autouse=True)
+def crontab_only_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """No test may reach the real crontab (see tests/crontab_guard.py); yields the fake's state
+    file (absent until something installs a crontab)."""
+    state = tmp_path / "fake-crontab" / "crontab"
+    state.parent.mkdir()
+    monkeypatch.setenv(crontab_guard.STATE_VAR, str(state))
+    monkeypatch.delenv("GATECTL_FAKE_CRONTAB_FAIL", raising=False)
+    monkeypatch.setenv("PATH", f"{crontab_guard.FAKE_DIR}{os.pathsep}{os.environ.get('PATH', '')}")
+    crontab_guard.ATTEMPTS.clear()
+    monkeypatch.setattr(
+        SubprocessGateway, "start", crontab_guard.guarded_start(SubprocessGateway.start)
+    )
+    yield state
+    assert not crontab_guard.ATTEMPTS, "a test tried to run the real crontab"

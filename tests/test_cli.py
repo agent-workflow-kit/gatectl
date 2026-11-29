@@ -588,11 +588,12 @@ def _run_gatectl(argv: list[str], *, stdout: Any, stderr: Any = subprocess.PIPE,
     return subprocess.run(cmd, env=env, stdout=stdout, stderr=stderr, timeout=60, check=False)
 
 
-# (argv, intended exit code): not implemented -> 1, usage -> 2
+# (argv, intended exit code): every command is implemented now, so the success case is a
+# read-only command that needs no state (`policies` with no config): success -> 0, usage -> 2.
 _STREAM_CASES = [
-    (["cron", "install", "--json"], 1),
+    (["--json", "policies"], 0),
     (["check", "p", "--js"], 2),
-    (["cron", "install"], 1),
+    (["policies"], 0),
 ]
 
 

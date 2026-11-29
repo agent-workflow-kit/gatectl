@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Fake ``crontab`` for gatectl's tests. Test fixture only: nothing in src/ uses it.
+
+The state is one file named by ``GATECTL_FAKE_CRONTAB`` (absent file: no crontab). The tests'
+autouse guard (tests/conftest.py) puts this directory first on PATH and sets the variable to a
+file in the test's own scratch directory. Without the variable the program refuses with exit 97
+and a loud message, so a run that escaped the guard fails instead of touching a real crontab.
+This program never reads, writes or runs anything outside that one file and its ``.calls`` log.
+
+Supported: ``-l`` (print; exit 1 with "no crontab for <user>" on stderr when there is none) and
+``-`` (replace from stdin). Every call appends its argv as one JSON line to ``<state>.calls``.
+``GATECTL_FAKE_CRONTAB_FAIL`` is ``list`` or ``write`` (exit 1 with a message that quotes a
+canary), ``hang`` or ``hang-write`` (hangs only on ``-``; writes its pid to ``<state>.pid``, then sleeps) or unset.
+"""
+
+import json
+import os
+import sys
+import time
+
+state = os.environ.get("GATECTL_FAKE_CRONTAB")
+if not state or not os.path.isabs(state):
+    sys.stderr.write("fake crontab: REFUSED, GATECTL_FAKE_CRONTAB is not set (guard bypassed?)\n")
+    sys.exit(97)
+
+with open(state + ".calls", "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+
+fail = os.environ.get("GATECTL_FAKE_CRONTAB_FAIL", "")
+args = sys.argv[1:]
+if fail == "hang" or (fail == "hang-write" and args == ["-"]):
+    # The sentinel: the pid file appears (atomically) only once the program is running, so a
+    # test can wait for it instead of guessing how long the start takes.
+    with open(state + ".pid.new", "w", encoding="ascii") as f:
+        f.write(str(os.getpid()))
+    os.replace(state + ".pid.new", state + ".pid")
+    time.sleep(600)
+if args == ["-l"]:
+    if fail == "list":
+        sys.stderr.write("crontab: cannot read SECRET-CANARY\n")
+        sys.exit(1)
+    try:
+        with open(state, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        sys.stderr.write("no crontab for tester\n")
+        sys.exit(1)
+    sys.stdout.buffer.write(data)
+    sys.exit(0)
+if args == ["-"]:
+    data = sys.stdin.buffer.read()
+    if fail == "write":
+        sys.stderr.write("crontab: bad minute SECRET-CANARY\n")
+        sys.exit(1)
+    tmp = state + ".new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, state)
+    sys.exit(0)
+sys.stderr.write("fake crontab: unsupported arguments\n")
+sys.exit(2)
