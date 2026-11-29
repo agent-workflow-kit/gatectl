@@ -59,6 +59,7 @@ def test_empty_config_has_every_documented_default(tmp_path: Path) -> None:
     assert a.max_parallel == 3
     assert a.min_start_budget == timedelta(seconds=30)
     assert a.input_max_bytes == 65536
+    assert a.max_runs_per_hour is None
     assert s.retention.older_than is None
     assert (s.hooks.post_decision, s.hooks.post_outcome, s.hooks.post_state_change) == ([], [], [])
     assert c.policies == {}
@@ -141,6 +142,12 @@ RANGES: list[tuple[str, str, list[Any], list[Any]]] = [
         [-0.0001, 1.0001, 2, "0.5", True, None],
     ),
     ("agent", "input_max_bytes", [1024, 1048576], [1023, 1048577, 0, "2048", True]),
+    (
+        "agent",
+        "max_runs_per_hour",
+        [None, 1, 1000000, 60],
+        [0, -1, 1000001, "5", 1.5, 5.0, True, False, 10**30],
+    ),
     ("retention", "older_than", [None, "1ms", "30d"], ["0", 0, "0s", "-1d", True, "x"]),
 ]
 

@@ -89,7 +89,15 @@ def test_create_makes_private_dir_and_files_with_the_schema(sdir: Path) -> None:
         assert stat.S_IMODE((sdir / name).stat().st_mode) == 0o600, name
     con = sqlite3.connect(f"file:{sdir / 'state.db'}?mode=ro", uri=True)
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"meta", "policy_state", "decisions", "outcomes", "agent_cache", "agent_slots"} <= tables
+    assert {
+        "meta",
+        "policy_state",
+        "decisions",
+        "outcomes",
+        "agent_cache",
+        "agent_slots",
+        "agent_runs",
+    } <= tables
     assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     version = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
     assert version == str(store.latest_version())
@@ -375,7 +383,7 @@ def test_migrations_are_additive_only() -> None:
 
 
 V2 = (
-    2,
+    3,
     (
         "ALTER TABLE policy_state ADD COLUMN note TEXT",
         "CREATE INDEX IF NOT EXISTS policy_state_by_state ON policy_state(state)",
@@ -392,7 +400,7 @@ def test_a_later_migration_applies_once_and_keeps_every_row(
     s.close()
     monkeypatch.setattr(store, "MIGRATIONS", (*store.MIGRATIONS, V2))
     s = opened(sdir)
-    assert s.schema_version() == 2
+    assert s.schema_version() == 3
     assert {(r.scope, r.state) for r in s.rows("p")} == {
         ("*", "enforced"),
         ("github.com/o/r", "shadow"),
@@ -408,7 +416,7 @@ def test_a_failing_migration_rolls_back_whole(sdir: Path, monkeypatch: pytest.Mo
     put(s)
     s.close()
     bad = (
-        2,
+        3,
         ("ALTER TABLE policy_state ADD COLUMN note TEXT", "ALTER TABLE nosuch ADD COLUMN x TEXT"),
     )
     monkeypatch.setattr(store, "MIGRATIONS", (*store.MIGRATIONS, bad))
@@ -728,14 +736,14 @@ def test_validate_queries_work_against_a_real_store(sdir: Path) -> None:
     assert validate._read_db(sdir / "state.db").version is validate._SKIP
     s.close()
     assert validate._read_db(sdir / "state.db").names == {"alpha", "beta", "gamma"}
-    assert validate._read_db(sdir / "state.db").version == 1  # schema_version row is found
+    assert validate._read_db(sdir / "state.db").version == store.latest_version()
 
 
 def test_fresh_store_is_usable_for_validate_and_has_no_orphans(sdir: Path) -> None:
     opened(sdir).close()
     audit_line(sdir)
     found = validate._read_db(sdir / "state.db")
-    assert found.names == set() and found.version == 1
+    assert found.names == set() and found.version == store.latest_version()
 
 
 # --- real processes ------------------------------------------------------------------------------

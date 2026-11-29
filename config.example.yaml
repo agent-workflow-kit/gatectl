@@ -43,6 +43,7 @@ agent:
   max_parallel: 3              # live agent runs across all gatectl processes
   min_start_budget: 30s        # least remaining budget at which an agent check may start
   input_max_bytes: 65536       # largest pretty-printed input an agent check accepts (1024 to 1048576); a larger input, or one with a line over 16 KiB, escalates
+  max_runs_per_hour: null      # cap on agent runs started per hour across all processes (1 to 1000000); over it a check escalates busy; null: no cap
 
 retention:
   older_than: null  # prune deletes older rows; null: prune does nothing without --older-than

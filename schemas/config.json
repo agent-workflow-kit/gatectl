@@ -180,6 +180,20 @@
           "maximum": 1048576,
           "default": 65536,
           "description": "Largest pretty-printed input an agent check accepts; a larger input escalates with input_invalid before a session starts."
+        },
+        "max_runs_per_hour": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "At most this many agent runs start in any hour, across all gatectl processes; over it an agent check escalates with busy. null: no limit. Not settable from the environment."
         }
       },
       "additionalProperties": false,

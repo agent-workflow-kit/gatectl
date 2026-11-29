@@ -274,7 +274,7 @@ class Defaults(_Base):
 
 
 class Agent(_Base):
-    nullable = frozenset({"model", "permission_profile"})
+    nullable = frozenset({"model", "permission_profile", "max_runs_per_hour"})
     skill: Skill = "gatectl:gate-check"
     plugin_dirs: list[AbsolutePath] = Field(default_factory=list)
     model: NonEmptyStr | None = None
@@ -290,6 +290,7 @@ class Agent(_Base):
     max_parallel: Annotated[int, AfterValidator(_int_range(1, 32))] = 3
     min_start_budget: StartBudgetDuration = timedelta(seconds=30)
     input_max_bytes: Annotated[int, AfterValidator(_int_range(1024, 1048576))] = 65536
+    max_runs_per_hour: Annotated[int, AfterValidator(_int_range(1, 1000000))] | None = None
 
 
 class Retention(_Base):

@@ -158,6 +158,7 @@ def test_settings_default_from_the_agent_block_and_the_bundled_profile() -> None
     assert cfg.timeout == 300.0 and cfg.cache_ttl == timedelta(minutes=10)
     assert cfg.permission_profile == "/bundled/permission-profile.json"
     assert (cfg.max_parallel, cfg.min_start_budget, cfg.input_max_bytes) == (3, 30.0, 65536)
+    assert cfg.max_runs_per_hour is None
 
 
 def test_settings_prefer_the_check_over_the_agent_block() -> None:

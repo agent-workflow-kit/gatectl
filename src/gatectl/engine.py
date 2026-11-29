@@ -726,7 +726,10 @@ def _run_agent(run: _Run, check: AgentCheck, finish: _Finish) -> Entry:
                 min_start_budget=cfg.min_start_budget,
                 monotonic=env.monotonic,
                 cancel=run.cancelled,
+                max_runs_per_hour=cfg.max_runs_per_hour,
             )
+        except slots.RateLimited:
+            return finish("escalate", "busy", "agent run rate limit reached")
         except InternalError:
             return finish("escalate", "check_error", "agent slot unavailable")
         if slot is None:
