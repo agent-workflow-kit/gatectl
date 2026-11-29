@@ -1,0 +1,1 @@
+{"tool":"gatectl","hook":"post-outcome","object_type":"outcome","object_id":"gd-4k2m7q5x3a2b","repo":null,"policy":"p","scope":"*","outcome":"agree","signal":"human","actor":"human:ann","effective_outcome":"agree","previous_effective_outcome":"pending","miss":null}

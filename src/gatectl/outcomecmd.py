@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from gatectl import audit, history, ids, inputs
+from gatectl import audit, history, ids, inputs, posthooks
 from gatectl import store as store_mod
 from gatectl.clock import now_ts
 from gatectl.config import LoadedConfig, load_for_command
@@ -241,8 +241,34 @@ def handle(ctx: Context) -> Result:
 
         done = store.transact(body)
 
-    # TODO(#31): fire post-outcome (previous_effective_outcome is done.previous) and, when
-    # done.state_change is set, post-state-change (cause miss), after the commit.
+    after = posthooks.fire(
+        [
+            posthooks.outcome_event(
+                loaded.shared.hooks.post_outcome,
+                decision_id=done.decision_id,
+                policy=done.policy,
+                scope=done.scope,
+                outcome=verdict,
+                signal_name=signal,
+                actor=actor,
+                effective=done.effective,
+                previous=done.previous,
+                miss=done.miss,
+            ),
+            posthooks.state_change_event(
+                loaded.shared.hooks.post_state_change,
+                policy=done.policy,
+                scope=done.scope,
+                state="shadow",
+                previous_state="enforced",  # implied by the drop rule
+                cause="miss",
+                actor=actor,
+                decision_id=done.decision_id,
+            )
+            if done.state_change is not None
+            else None,
+        ]
+    )
     if done.skipped_drop:
         _log_drop_skipped(done)
     payload = {
@@ -263,7 +289,13 @@ def handle(ctx: Context) -> Result:
     warning = None
     if loaded.shared_problems and not ctx.quiet:
         warning = "gatectl: warning config_problem: a shared key is invalid, see gatectl validate"
-    return Result(payload=payload, text=sanitize(text, 1024), stderr=warning)
+    return Result(
+        payload=payload,
+        text=sanitize(text, 1024),
+        stderr=warning,
+        detach=after is not None,
+        after_detach=after,
+    )
 
 
 def _drop_applies(store: store_mod.Store, loaded: LoadedConfig, d: _Decision) -> bool:
