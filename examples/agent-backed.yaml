@@ -16,7 +16,9 @@
 #
 # INPUT. `repo`, `pr` and `head_sha` together are the REVISION KEY: the decision is bound to the
 # exact head it saw, so push a new head and the gate decides again (the agent cache is keyed on
-# the input too).
+# the input too). The caller may also send `object_type` and `object_id`: they are recorded with
+# the decision and, when `object_id` is absent, the case key is the hash of the whole input
+# minus the `ignore` keys (this policy lists none).
 #
 # HOOK. Wire it as a `pre-` hook of the calling tool, with a hook timeout at least 30 s above
 # gatectl's --timeout (an agent run can end up to 28 s after its deadline):
@@ -32,10 +34,7 @@
 # before saving this file into your config.
 #
 # TRY IT (needs claude-session; a real model run):
-#   echo '{"repo": "example.com/org/repo", "pr": 7, "head_sha": "0123abcd",
-#          "diff_sha256": "ab12", "files_changed": 2, "additions": 10, "deletions": 3,
-#          "sensitive": false, "reads_third_party": false, "tainted": false}' \
-#     | gatectl check respond-auto
+#   echo '{"repo": "example.com/org/repo", "pr": 7, "head_sha": "0123abcd", "diff_sha256": "ab12", "files_changed": 2, "additions": 10, "deletions": 3, "sensitive": false, "reads_third_party": false, "tainted": false}' | gatectl check respond-auto
 
 policies:
   respond-auto:
@@ -66,5 +65,6 @@ policies:
           Escalate if the change touches authentication, permissions or build scripts, or if
           you are unsure.
         threshold: 0.8
+        model: haiku
         timeout: 240s
         cache_ttl: 10m

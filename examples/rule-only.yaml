@@ -2,6 +2,8 @@
 #
 # Copy the `policies:` block into your gatectl config.yaml (or a config.d drop-in).
 # Every value is a generic placeholder: adapt the field names to the payload your caller sends.
+# Without claude-session installed, `gatectl validate` may warn `session_cmd_unresolved`; that is
+# harmless here, because this policy has no agent check.
 #
 # STATE. The policy starts in `shadow`: every check runs and is recorded, but `gatectl check`
 # never blocks (exit 0 whatever the decision). `enforced` is not accepted in a config file; a
@@ -11,7 +13,9 @@
 # INPUT. `input` declares the top-level keys the caller must send. `head_sha` is the REVISION
 # KEY: listing it in `require` makes it a declared field of every decision, so a later action
 # can prove which revision the gate looked at (compare it with `gatectl show <id> --json`).
-# `ignore` lists volatile keys left out of the cache key and case identity.
+# `ignore` lists volatile keys left out of the cache key and case identity. The caller may also
+# send `object_type` and `object_id`: they are recorded with the decision and, when `object_id`
+# is absent, the case key is the hash of the whole input minus the `ignore` keys.
 #
 # HOOK. Wire the policy as a `pre-` hook in the config of the tool that calls it. The hook
 # timeout must be at least 30 s above gatectl's --timeout, or a slow check is killed and counted
@@ -20,14 +24,13 @@
 #   hooks:
 #     pre-merge:
 #       - cmd: "gatectl check merge-ready --timeout 60"
-#         timeout: 90
+#         timeout: 120
 #
 # See README.md, "Using it as a hook" (wiring checklist), and docs/interface.md, "Using gatectl
 # as a hook". Run `gatectl validate` before saving this file into your config.
 #
 # TRY IT (a scratch run; the decision is recorded in shadow):
-#   echo '{"repo": "example.com/org/repo", "pr": 7, "head_sha": "0123abcd",
-#          "ci": {"state": "passing"}, "review": {"approvals": 1}}' | gatectl check merge-ready
+#   echo '{"repo": "example.com/org/repo", "pr": 7, "head_sha": "0123abcd", "ci": {"state": "passing"}, "review": {"approvals": 1}}' | gatectl check merge-ready
 
 policies:
   merge-ready:
