@@ -160,7 +160,7 @@ uv tool install git+https://github.com/agent-workflow-kit/gatectl
 
 ## Development
 
-`make verify` runs lint, format check, type check, the full test suite, markdown lint and the schema check. The suite is large (about 8000 tests, many of them process tests) and has grown with each stage, so a full `make verify` takes several minutes and more on a loaded machine; run a single file with `uv run pytest tests/<file>` while iterating and the full verify before a commit. `make live` runs the live suite against the real claude-session and a real model; it is billed, uses your login and is run only by a human with `make live GATECTL_LIVE=1` (see [design.md](docs/design.md#live-test-map)). It is never part of `make verify` or CI.
+`make verify` runs lint, format check, type check, the full test suite, markdown lint and the schema check. The suite is large (about 8000 tests, many of them process tests) and has grown with each stage, so a full `make verify` takes several minutes (about 9 minutes with 8200 tests on a loaded machine); run a single file with `uv run pytest tests/<file>` while iterating and the full verify before a commit. `make live` runs the live suite against the real claude-session and a real model; it is billed, uses your login and is run only by a human with `make live GATECTL_LIVE=1` (see [design.md](docs/design.md#live-test-map)). It is never part of `make verify` or CI.
 
 ## Documentation
 
