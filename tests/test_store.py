@@ -8,6 +8,7 @@ import os
 import sqlite3
 import stat
 import time
+import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -1150,3 +1151,201 @@ def test_a_state_directory_under_a_file_is_a_plain_refusal_not_a_traceback(tmp_p
     with pytest.raises(InternalError, match="not a real directory") as caught:
         store.open_store(blocker / "gatectl", create=False)
     assert caught.value.reason is None
+
+
+# --- a file seen while another process writes it (#90) -------------------------------------------
+
+
+def _torn_db(sdir: Path) -> tuple[Path, bytes]:
+    """A real database closed cleanly (so no WAL is left: the peek reads it unlocked), then cut
+    short the way a reader sees it while a closing process checkpoints into it."""
+    s = opened(sdir)
+    put(s)
+    s.close()
+    path = sdir / "state.db"
+    whole = path.read_bytes()
+    assert len(whole) > 4096
+    path.write_bytes(whole[:4096])
+    return path, whole
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_file_that_is_complete_by_the_second_look_is_not_refused(
+    sdir: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    path, whole = _torn_db(sdir)
+    looks: list[int] = []
+
+    def writer_finishes() -> None:
+        looks.append(1)
+        path.write_bytes(whole)
+
+    monkeypatch.setattr(store, "_peek_settle", writer_finishes)
+    s = store.open_store(sdir, create=create)
+    assert s is not None
+    with s:
+        assert s.rows("p")[0].state == "shadow"
+    assert looks == [1]
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_file_that_stays_torn_is_refused_untouched(sdir: Path, create: bool) -> None:
+    path, _ = _torn_db(sdir)
+    before = digest(path)
+    with pytest.raises(InternalError) as info:
+        store.open_store(sdir, create=create)
+    assert info.value.message == "state.db is not a usable database"
+    assert digest(path) == before
+    assert listing(sdir) == ["state.db"]
+
+
+def _age(path: Path, seconds: float = 10.0) -> None:
+    old = time.time_ns() - int(seconds * 1e9)
+    os.utime(path, ns=(old, old))
+
+
+def _record_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    sleeps: list[float] = []
+    monkeypatch.setattr(store, "_sleep", sleeps.append)
+    return sleeps
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_same_size_rewrite_in_the_same_tick_is_not_refused(
+    sdir: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    s = opened(sdir)
+    put(s)
+    s.close()
+    path = sdir / "state.db"
+    whole = path.read_bytes()
+    # whatever the load, the file always counts as freshly written
+    monkeypatch.setattr(store, "_PEEK_QUIET", 3600.0)
+    with open(path, "r+b") as fh:
+        fh.write(bytes(100))  # the header is not there yet; the size is already final
+    os.utime(path)  # mtime is now, before the first look
+    calls: list[int] = []
+
+    def writer_finishes() -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            stat = os.lstat(path)
+            with open(path, "r+b") as fh:
+                fh.write(whole[:100])
+            # the same clock tick: inode, size and mtime are what the first look saw
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    monkeypatch.setattr(store, "_peek_settle", writer_finishes)
+    s = store.open_store(sdir, create=create)
+    assert s is not None
+    with s:
+        assert s.rows("p")[0].state == "shadow"
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_stable_old_foreign_file_is_refused_without_sleeping(
+    sdir: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    sdir.mkdir(parents=True, mode=0o700)
+    path = sdir / "state.db"
+    path.write_bytes(b"not sqlite at all, " * 50)
+    os.chmod(path, 0o600)
+    _age(path)
+    sleeps = _record_sleeps(monkeypatch)
+    with pytest.raises(InternalError) as info:
+        store.open_store(sdir, create=create)
+    assert info.value.message == "state.db is not a gatectl database"
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_torn_header_that_is_restored_by_the_second_look_is_not_refused(
+    sdir: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    s = opened(sdir)
+    put(s)
+    s.close()
+    path = sdir / "state.db"
+    whole = path.read_bytes()
+    path.write_bytes(bytes(4096) + whole[4096:])  # first page zeroed: error 26 (not a database)
+    _age(path)
+
+    def writer_finishes() -> None:
+        path.write_bytes(whole)
+        later = time.time_ns() + 5_000_000_000
+        os.utime(path, ns=(later, later))  # the signature differs from the first look
+
+    monkeypatch.setattr(store, "_peek_settle", writer_finishes)
+    s = store.open_store(sdir, create=create)
+    assert s is not None
+    with s:
+        assert s.rows("p")[0].state == "shadow"
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_file_that_keeps_changing_is_refused_at_the_deadline(
+    sdir: Path, monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
+    sdir.mkdir(parents=True, mode=0o700)
+    path = sdir / "state.db"
+    path.write_bytes(b"not sqlite at all, " * 50)
+    os.chmod(path, 0o600)
+    looks: list[int] = []
+
+    def writer_keeps_writing() -> None:
+        looks.append(1)
+        with open(path, "ab") as fh:
+            fh.write(b"x")  # a new size every time
+
+    monkeypatch.setattr(store, "_peek_settle", writer_keeps_writing)
+    ticks = iter(x * 0.5 for x in range(10_000))  # a fake clock: half a second per reading
+    fake_time = types.SimpleNamespace(
+        monotonic=lambda: next(ticks), time_ns=time.time_ns, sleep=time.sleep
+    )
+    monkeypatch.setattr(store, "time", fake_time)
+    sleeps = _record_sleeps(monkeypatch)
+    with pytest.raises(InternalError) as info:
+        store.open_store(sdir, create=create)
+    assert info.value.message == "state.db is not a gatectl database"
+    assert len(looks) > 1
+    assert len(sleeps) == len(looks) - 1
+
+
+def test_a_zero_length_file_with_no_history_is_initialized(sdir: Path) -> None:
+    sdir.mkdir(parents=True, mode=0o700)
+    path = sdir / "state.db"
+    path.write_bytes(b"")
+    os.chmod(path, 0o600)
+    s = opened(sdir)
+    with s:
+        assert s.schema_version() == store.latest_version()
+
+
+def test_a_zero_length_file_is_nothing_stored_for_a_reader(sdir: Path) -> None:
+    sdir.mkdir(parents=True, mode=0o700)
+    path = sdir / "state.db"
+    path.write_bytes(b"")
+    os.chmod(path, 0o600)
+    assert store.open_store(sdir, create=False) is None
+    assert listing(sdir) == ["state.db"]
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_a_directory_named_state_db_is_refused(sdir: Path, create: bool) -> None:
+    sdir.mkdir(parents=True, mode=0o700)
+    (sdir / "state.db").mkdir(mode=0o700)
+    with pytest.raises(InternalError) as info:
+        store.open_store(sdir, create=create)
+    assert info.value.message == "state.db is not a regular file"
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_junk_bytes_are_a_foreign_database_not_an_unusable_one(sdir: Path, create: bool) -> None:
+    sdir.mkdir(parents=True, mode=0o700)
+    path = sdir / "state.db"
+    path.write_bytes(b"not sqlite at all, " * 50)
+    os.chmod(path, 0o600)
+    with pytest.raises(InternalError) as info:
+        store.open_store(sdir, create=create)
+    assert info.value.message == "state.db is not a gatectl database"
+    assert listing(sdir) == ["state.db"]
