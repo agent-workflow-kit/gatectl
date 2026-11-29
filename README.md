@@ -69,6 +69,7 @@ Optional: `gatectl policies` lists policies, states and recommendations, `gatect
 gatectl check <policy> [--input <file> | --input -] [--timeout <seconds>] [--repo <id>] [--no-cache] [--dry-run] [--actor A]
 gatectl outcome <decision-id> agree|disagree [--signal S] [--reason-file F|-]
 gatectl decisions [--since T] [--policy P] [--repo R] [--object-id X] [--outcome pending|agree|disagree] [--decision allow|deny|escalate] [--declared key=value] [--limit N]
+gatectl browse [--since T] [--policy P] [--repo R] [--object-id X] [--outcome pending|agree|disagree] [--decision allow|deny|escalate] [--declared key=value] [--limit N]
 gatectl show <decision-id>
 gatectl stats [--policy P] [--repo R] [--since T]
 gatectl set <policy> off|shadow|enforced [--repo ID] [--all] [--reason-file F]

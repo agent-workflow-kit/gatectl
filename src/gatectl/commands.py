@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from gatectl import (
+    browse,
     cron,
     decisions,
     engine,
@@ -69,6 +70,10 @@ def _add_decisions(p: argparse.ArgumentParser) -> None:
     p.add_argument("--limit", metavar="N")
 
 
+def _add_browse(p: argparse.ArgumentParser) -> None:
+    _add_decisions(p)  # the same filters; stats uses --policy, --repo and --since of them
+
+
 def _add_show(p: argparse.ArgumentParser) -> None:
     p.add_argument("id", metavar="<decision-id>")
 
@@ -120,6 +125,7 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("decisions", "list recorded decisions", _add_decisions),
     CommandSpec("show", "show one decision in full", _add_show),
     CommandSpec("stats", "track records and recommendations", _add_stats),
+    CommandSpec("browse", "browse decisions and track records in a terminal", _add_browse),
     CommandSpec("set", "set a policy's state", _add_set),
     CommandSpec("policies", "list policies, states and records", _add_policies),
     CommandSpec("validate", "lint the config", _add_validate),
@@ -131,6 +137,7 @@ SPECS: tuple[CommandSpec, ...] = (
 
 # Command name -> handler. A command with no entry fails with "command not implemented".
 HANDLERS: dict[str, Handler] = {
+    "browse": browse.handle,
     "check": engine.handle,
     "cron": cron.handle,
     "decisions": decisions.handle_decisions,

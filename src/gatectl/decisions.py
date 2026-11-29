@@ -8,6 +8,7 @@ is opened and none is echoed in an error; filters reach SQL only as bound parame
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 from datetime import UTC, datetime
@@ -57,8 +58,7 @@ def parse_policy(text: str | None) -> str | None:
     return text
 
 
-def _filters(ctx: Context) -> history.Filters:
-    args = ctx.args
+def filters_of(args: argparse.Namespace) -> history.Filters:
     since = None
     if args.since is not None:
         since = format_ts(parse_since(args.since, datetime.now(UTC)))
@@ -81,7 +81,7 @@ def _line(text: str) -> str:
     return sanitize(text, _LINE_CAP)
 
 
-def _decision_line(d: dict[str, Any]) -> str:
+def decision_line(d: dict[str, Any]) -> str:
     parts = [
         d["decision_id"],
         d["time"],
@@ -100,7 +100,7 @@ def _decision_line(d: dict[str, Any]) -> str:
 
 def handle_decisions(ctx: Context) -> Result:
     limit = parse_limit(ctx.args.limit)
-    filters = _filters(ctx)
+    filters = filters_of(ctx.args)
     loaded = load_for_command(ctx.command, ctx.args, ctx.config)
     store = store_mod.open_store(create=False)
     rows: list[dict[str, Any]] = []
@@ -111,7 +111,7 @@ def handle_decisions(ctx: Context) -> Result:
         with store:
             require_known(loaded, store, filters.policy)
             rows, truncated = history.list_decisions(store, filters, limit, set(loaded.policies))
-    lines = [_decision_line(d) for d in rows] or ["no decisions"]
+    lines = [decision_line(d) for d in rows] or ["no decisions"]
     if truncated:
         lines.append("(truncated: more decisions match; raise --limit)")
     return Result(
@@ -130,7 +130,7 @@ def require_known(loaded: LoadedConfig, store: store_mod.Store | None, policy: s
     raise UsageError("unknown policy", details={"kind": "unknown_policy"})
 
 
-def _show_text(d: dict[str, Any]) -> str:
+def show_text(d: dict[str, Any]) -> str:
     lines = [
         f"{d['decision_id']} {d['policy']}@{d['scope']} {d['decision']} ({d['reason']})"
         + ("" if d["configured"] else " (policy removed)"),
@@ -175,4 +175,4 @@ def handle_show(ctx: Context) -> Result:
         raise NotFoundError("no such decision")
     with store, store.snapshot():
         document = history.load(store, history.resolve(store, ref), set(loaded.policies))
-    return Result(payload=document, text=_show_text(document), stderr=warning(ctx, loaded))
+    return Result(payload=document, text=show_text(document), stderr=warning(ctx, loaded))
