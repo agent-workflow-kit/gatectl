@@ -747,3 +747,31 @@ def test_a_gated_start_survives_a_closed_descriptor_0(tmp_path: Path) -> None:
     )
     assert done.returncode == 0, done.stderr
     assert ran.exists()
+
+
+@pytest.mark.parametrize("failing_call", [1, 2])
+def test_a_failed_move_above_stdio_leaks_no_gate_pipe_end(
+    monkeypatch: pytest.MonkeyPatch, failing_call: int
+) -> None:
+    import errno
+
+    from gatectl import gateway
+
+    real = gateway._move_above_stdio
+    calls = 0
+
+    def flaky(fd: int) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == failing_call:
+            os.close(fd)  # as the real one does, whether or not the dup succeeds
+            raise OSError(errno.EMFILE, "too many open files")
+        return real(fd)
+
+    monkeypatch.setattr(gateway, "_move_above_stdio", flaky)
+    before = sorted(os.listdir("/proc/self/fd"))
+    with pytest.raises(OSError) as info:
+        SubprocessGateway().start(gated(py("pass")))
+    assert info.value.errno == errno.EMFILE
+    assert calls == failing_call
+    assert sorted(os.listdir("/proc/self/fd")) == before

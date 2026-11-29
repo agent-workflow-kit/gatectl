@@ -375,9 +375,19 @@ class SubprocessGateway:
         # With descriptor 0, 1 or 2 closed in this process ``os.pipe`` can return one of them,
         # and the child's own stdin/stdout/stderr set-up would overwrite it: move the child's
         # ends to 3 or above (still close-on-exec).
-        gate_r = _move_above_stdio(gate_r)
-        status_w = _move_above_stdio(status_w)
+        # Every end still open is closed on any failure; ``_move_above_stdio`` closes the
+        # original itself, so a failed move leaves nothing of that end to close.
+        opened = {gate_r, gate_w, status_r, status_w}
         try:
+            for_child = []
+            for fd in (gate_r, status_w):
+                try:
+                    moved = _move_above_stdio(fd)
+                finally:
+                    opened.discard(fd)
+                opened.add(moved)
+                for_child.append(moved)
+            gate_r, status_w = for_child
             argv = (
                 sys.executable,
                 "-I",
@@ -391,12 +401,11 @@ class SubprocessGateway:
             )
             child = self._start(spec, argv, (gate_r, status_w))
         except BaseException:
-            os.close(gate_w)
-            os.close(status_r)
+            for fd in opened:
+                os.close(fd)
             raise
-        finally:
-            os.close(gate_r)
-            os.close(status_w)
+        os.close(gate_r)
+        os.close(status_w)
         child._gate, child._status = gate_w, status_r
         return child
 
