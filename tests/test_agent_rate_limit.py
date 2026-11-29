@@ -19,8 +19,7 @@ import pytest
 
 from gatectl import slots, store
 from tests.agent_util import Fake, config, judged, limits_env
-from tests.check_util import isolate, rows, write_input
-from tests.check_util import REPO, do_check
+from tests.check_util import REPO, do_check, isolate, rows, write_input
 from tests.command_util import config_file
 from tests.proc_util import Tracker
 

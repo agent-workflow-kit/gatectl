@@ -736,7 +736,7 @@ def test_validate_queries_work_against_a_real_store(sdir: Path) -> None:
     assert validate._read_db(sdir / "state.db").version is validate._SKIP
     s.close()
     assert validate._read_db(sdir / "state.db").names == {"alpha", "beta", "gamma"}
-    assert validate._read_db(sdir / "state.db").version == store.latest_version()  # schema_version row is found
+    assert validate._read_db(sdir / "state.db").version == store.latest_version()
 
 
 def test_fresh_store_is_usable_for_validate_and_has_no_orphans(sdir: Path) -> None:
