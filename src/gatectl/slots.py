@@ -30,13 +30,15 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from gatectl import clock, ids, procinfo
 from gatectl.errors import InternalError
 from gatectl.store import Store, StoreBusyError, cut_sql, uncut
 
 MAX_PARALLEL_LIMIT = 32  # the config bound of ``agent.max_parallel``
+MAX_RUNS_PER_HOUR_LIMIT = 1_000_000  # the config bound of ``agent.max_runs_per_hour``
+RUN_WINDOW = timedelta(hours=1)
 POLL_SECONDS = 0.25
 MAX_WAIT_SECONDS = 86400.0  # the longest deadline there is
 _ROW_LIMIT = 10000  # rows one acquire looks at; more than that is treated as full
@@ -119,6 +121,22 @@ def _check_cap(max_parallel: object) -> int:
     ):
         raise ValueError("max_parallel must be an integer from 1 to 32")
     return max_parallel
+
+
+class RateLimited(Exception):
+    """``agent.max_runs_per_hour`` runs already started in the last hour: no run may start."""
+
+
+def _check_runs(limit: object) -> int | None:
+    if limit is None:
+        return None
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or not 1 <= limit <= MAX_RUNS_PER_HOUR_LIMIT
+    ):
+        raise ValueError("max_runs_per_hour must be an integer from 1 to 1000000")
+    return limit
 
 
 def _check_decision(decision_id: object) -> str:
@@ -245,23 +263,42 @@ def try_acquire(
     max_parallel: int,
     expires_at: datetime,
     now: datetime | None = None,
+    max_runs_per_hour: int | None = None,
 ) -> Slot | None:
     """One attempt: a ``Slot``, or ``None`` when ``max_parallel`` holders are live.
+
+    With ``max_runs_per_hour`` set, the runs claimed in the last hour (``agent_runs``) are
+    counted in the same transaction as the slot insert and the claim is recorded there, so the
+    cap holds across processes; ``RateLimited`` when it is reached (checked before the slots:
+    waiting for a slot would not help). A run that finds no slot claims nothing.
 
     ``expires_at`` is the check's deadline plus 60 s (informational). Raises ``ValueError`` for
     arguments that are not what the callers pass and ``InternalError`` when the store fails.
     """
     cap = _check_cap(max_parallel)
+    run_cap = _check_runs(max_runs_per_hour)
     decision = _check_decision(decision_id)
     moment = now if now is not None else datetime.now(UTC)
     now_ts, expires_ts = _ts(moment), _ts(expires_at)
+    window_start = _ts(moment - RUN_WINDOW)
     slot = current_holder(decision)
     known = _snapshot(store, now_ts)  # /proc is read here, not under the write lock
 
     def body() -> Slot | None:
+        if run_cap is not None:
+            # A start in the future (a clock that stepped back) still counts: only old rows go.
+            store.execute("DELETE FROM agent_runs WHERE started_at <= ?", (window_start,))
+            (recent,) = store.query("SELECT COUNT(*) FROM agent_runs")[0]
+            if recent >= run_cap:
+                raise RateLimited
         live, _ = _sweep(store, now_ts, known=known)
         if live >= cap:
             return None
+        if run_cap is not None:
+            store.execute(
+                "INSERT INTO agent_runs(started_at, decision_id) VALUES (?, ?)",
+                (now_ts, decision),
+            )
         store.execute(
             "INSERT INTO agent_slots(holder_pid, holder_start, boot_id, decision_id, csession_id,"
             " started_at, expires_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
@@ -286,9 +323,11 @@ def wait_for_slot(
     monotonic: Callable[[], float] = time.monotonic,
     now: Callable[[], datetime] | None = None,
     cancel: Callable[[], bool] | None = None,
+    max_runs_per_hour: int | None = None,
 ) -> Slot | None:
     """Poll for a slot (Deadline, step 3). ``None`` means busy: the launch window ``L`` fell
-    below ``min_start_budget`` (or ``max_wait`` elapsed) with every slot still live."""
+    below ``min_start_budget`` (or ``max_wait`` elapsed) with every slot still live.
+    ``RateLimited`` propagates at once (see ``try_acquire``)."""
     started = monotonic()
     while True:
         try:
@@ -298,6 +337,7 @@ def wait_for_slot(
                 max_parallel=max_parallel,
                 expires_at=expires_at,
                 now=now() if now is not None else None,
+                max_runs_per_hour=max_runs_per_hour,
             )
         except StoreBusyError:
             slot = None  # the write lock is held by someone else: no slot yet, keep polling

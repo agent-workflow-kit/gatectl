@@ -546,6 +546,7 @@ class Settings:
     max_parallel: int
     min_start_budget: float
     input_max_bytes: int
+    max_runs_per_hour: int | None = None
 
 
 def resolve_settings(
@@ -575,6 +576,7 @@ def resolve_settings(
         max_parallel=block.max_parallel,
         min_start_budget=block.min_start_budget.total_seconds(),
         input_max_bytes=block.input_max_bytes,
+        max_runs_per_hour=block.max_runs_per_hour,
     )
 
 

@@ -150,6 +150,17 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
             )""",
         ),
     ),
+    (
+        2,
+        (
+            # One row per agent run that took a slot while ``agent.max_runs_per_hour`` was set.
+            """CREATE TABLE IF NOT EXISTS agent_runs(
+                started_at TEXT NOT NULL,
+                decision_id TEXT NOT NULL
+            )""",
+            "CREATE INDEX IF NOT EXISTS agent_runs_by_start ON agent_runs(started_at)",
+        ),
+    ),
 )
 
 

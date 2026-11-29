@@ -252,7 +252,7 @@ def test_timeouts_ttl_record_input_recommend_and_state_do_not_change_it(
     assert fp(tmp_path, bundled, noisy) == want
     shared = {
         "defaults": {"timeout": "5m", "script_timeout": "7s", "recommend": {"confidence": 0.5}},
-        "agent": {"timeout": "9m", "cache_ttl": "0", "max_parallel": 2},
+        "agent": {"timeout": "9m", "cache_ttl": "0", "max_parallel": 2, "max_runs_per_hour": 7},
         "session_cmd": ["/bin/other"],
         "retention": {"older_than": "30d"},
         "me": {"name": "someone"},
@@ -904,3 +904,11 @@ def test_recently_written_file_is_still_hashed(tmp_path: Path, bundled: Path) ->
     f = tmp_path / "fresh"
     f.write_bytes(b"fresh")
     assert argv_files(tmp_path, bundled, str(f)) == [hashlib.sha256(b"fresh").hexdigest()]
+
+
+def test_max_runs_per_hour_does_not_change_it(tmp_path: Path, bundled: Path) -> None:
+    base = policy_doc(agent_check())
+    want = fp(tmp_path, bundled, base)
+    for value in (None, 1, 60, 1000000):
+        shared = {"agent": {"max_runs_per_hour": value}}
+        assert fp(tmp_path, bundled, base, shared=shared) == want

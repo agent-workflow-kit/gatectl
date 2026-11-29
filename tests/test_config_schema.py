@@ -155,6 +155,7 @@ def _docs() -> list[dict[str, Any]]:
         ("agent", "threshold", [-1, 2, "x"]),
         ("agent", "max_parallel", [0, 33, 1.5]),
         ("agent", "input_max_bytes", [1023, 1048577]),
+        ("agent", "max_runs_per_hour", [0, -1, 1000001, 1.5, "5", True]),
         ("retention", "older_than", ["x", 5]),
     ]:
         docs.extend({section: {key: v}} for v in values)
