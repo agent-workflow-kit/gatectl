@@ -38,8 +38,15 @@ class _RecordingStdin(io.BytesIO):
 
 
 class FakeChild:
-    def __init__(self, spec: ChildSpec, result: FakeResult, pid: int) -> None:
+    def __init__(
+        self,
+        spec: ChildSpec,
+        result: FakeResult,
+        pid: int,
+        on_release: Callable[[], bytes] | None = None,
+    ) -> None:
         self.spec = spec
+        self._on_release = on_release
         self.pid = pid
         self.own_group = spec.own_group
         self.stdin: IO[bytes] | None = _RecordingStdin() if spec.stdin is Stdio.PIPE else None
@@ -53,6 +60,9 @@ class FakeChild:
         self._exit_code: int | None = None if result.running else result.returncode
         self.reaped = False  # set by poll()/wait(); a reaped child no longer takes signals
         self.released = False  # ``release()`` was called (a gated child may now run)
+        self.release_timeout: float | None = None  # what ``release`` was given
+        # What the gateway's first child (the watchdog) had been sent when ``release`` ran.
+        self.first_child_stdin_at_release: bytes | None = None
 
     @property
     def stdin_written(self) -> bytes:
@@ -79,8 +89,11 @@ class FakeChild:
         """True once the child exited (without reaping it); False while it is running."""
         return self._exit_code is not None
 
-    def release(self) -> None:
+    def release(self, timeout: float | None = None) -> None:
         self.released = True
+        self.release_timeout = timeout
+        if self._on_release is not None:
+            self.first_child_stdin_at_release = self._on_release()
 
     def signal_group(self, sig: int) -> None:
         if not self.own_group:
@@ -106,7 +119,11 @@ class FakeGateway:
 
     def start(self, spec: ChildSpec) -> Child:
         self.calls.append(spec)
-        child = FakeChild(spec, self.script(spec), self._next_pid)
+        child = FakeChild(spec, self.script(spec), self._next_pid, self._first_child_stdin)
         self._next_pid += 1
         self.children.append(child)
         return child
+
+    def _first_child_stdin(self) -> bytes:
+        stdin = self.children[0].stdin
+        return stdin.getvalue() if isinstance(stdin, io.BytesIO) else b""

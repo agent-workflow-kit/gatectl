@@ -20,6 +20,7 @@ only the group it was told about, under the rules in its docstring.
 from __future__ import annotations
 
 import enum
+import fcntl
 import os
 import select
 import subprocess
@@ -214,11 +215,14 @@ class Child(Protocol):
         """
         ...
 
-    def release(self) -> None:
+    def release(self, timeout: float | None = None) -> None:
         """Let a gated child run its program (``ChildSpec.gated``); a no-op for any other.
 
         Call it once the child's group is known to whoever will end it if the caller dies.
-        Safe to call twice. If the program cannot be executed, raises the ``OSError`` that
+        Safe to call twice. It waits at most ``min(10 s, timeout)`` to learn whether the
+        program was executed; past that it returns as if it had been, and a failed exec that
+        comes later ends the child with exit status 127 (reported by the exit, not as an error
+        here). If the program cannot be executed, raises the ``OSError`` that
         ``start`` would have raised for an ungated child (``filename`` is ``argv[0]``); the
         child is then ending and is still the caller's to reap. Any other ``OSError`` (``filename``
         ``None``) means the child was already gone.
@@ -246,6 +250,15 @@ class Gateway(Protocol):
 
 
 _STDIO = {Stdio.DEVNULL: subprocess.DEVNULL, Stdio.PIPE: subprocess.PIPE}
+
+
+def _move_above_stdio(fd: int) -> int:
+    if fd > 2:
+        return fd
+    try:
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    finally:
+        os.close(fd)
 
 
 class _Child:
@@ -277,20 +290,31 @@ class _Child:
         self._close_gate()
         return code
 
-    def release(self) -> None:
+    def release(self, timeout: float | None = None) -> None:
         gate, status = self._gate, self._status
-        self._gate = self._status = None
         if gate is None or status is None:
             return
+        self._gate = None
         try:
-            try:
-                os.write(gate, _GO)
-            finally:
-                os.close(gate)
-            # The status pipe is close-on-exec in the child: EOF is a successful exec, bytes
-            # are the errno of a failed one. The wait is bounded; an exec never takes long.
-            ready, _, _ = select.select([status], [], [], _EXEC_WAIT)
-            data = os.read(status, 64) if ready else b""
+            os.write(gate, _GO)
+        except BaseException:
+            self._status = None
+            os.close(status)
+            raise
+        finally:
+            os.close(gate)
+        # The status pipe is close-on-exec in the child: EOF is a successful exec, bytes are
+        # the errno of a failed one. The wait is bounded; an exec never takes long.
+        wait = _EXEC_WAIT if timeout is None else max(0.0, min(_EXEC_WAIT, timeout))
+        ready, _, _ = select.select([status], [], [], wait)
+        if not ready:
+            # Not known yet. Keep the read end open (``_close_gate`` closes it when the child
+            # is reaped): a late failed exec must still find a reader, or the gate dies of
+            # SIGPIPE instead of reporting the errno.
+            return
+        self._status = None
+        try:
+            data = os.read(status, 64)
         finally:
             os.close(status)
         if data.strip().isdigit():
@@ -348,6 +372,11 @@ class SubprocessGateway:
         # All four ends are close-on-exec: only ``pass_fds`` hands the child its two.
         gate_r, gate_w = os.pipe()
         status_r, status_w = os.pipe()
+        # With descriptor 0, 1 or 2 closed in this process ``os.pipe`` can return one of them,
+        # and the child's own stdin/stdout/stderr set-up would overwrite it: move the child's
+        # ends to 3 or above (still close-on-exec).
+        gate_r = _move_above_stdio(gate_r)
+        status_w = _move_above_stdio(status_w)
         try:
             argv = (
                 sys.executable,

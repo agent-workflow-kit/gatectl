@@ -12,6 +12,7 @@ import json
 import os
 import pickle
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -29,6 +30,7 @@ from gatectl.gateway import (
     SubprocessGateway,
     read_capped,
 )
+from tests.proc_util import Tracker
 
 PY = sys.executable
 
@@ -699,3 +701,49 @@ def test_a_gated_child_holds_no_descriptor_but_the_standard_three() -> None:
     with started(SubprocessGateway(), spec(argv, own_group=True, gated=True, env={})) as c:
         c.release()
         assert output(c).split() == [b"0", b"1", b"2"]
+
+
+def test_a_slow_exec_failure_after_the_release_bound_is_still_exit_127(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    # The gate is stopped, so ``release`` cannot learn the exec result within its bound: it must
+    # return, and keep the status pipe open so the later failure is reported by the gate (127),
+    # not by a SIGPIPE (-13). Nothing here sleeps: the stop and continue are explicit.
+    missing = str(tmp_path / "nope")
+    child = tracker.gateway().start(gated((missing, "a"), stdout=Stdio.DEVNULL))
+    os.kill(child.pid, signal.SIGSTOP)
+    status_fd = child._status  # type: ignore[attr-defined]
+    assert status_fd is not None
+    child.release(0.05)  # returns although the exec result is not known
+    os.kill(child.pid, signal.SIGCONT)
+    assert child.wait(timeout=30) == 127
+    assert child._status is None  # type: ignore[attr-defined]
+    with pytest.raises(OSError):
+        os.fstat(status_fd)  # the status read end was closed, not leaked
+
+
+def test_a_gated_start_survives_a_closed_descriptor_0(tmp_path: Path) -> None:
+    # With fd 0 closed, ``os.pipe`` hands out 0: the child-side ends must still reach the gate.
+    ran = tmp_path / "ran"
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    helper = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {src!r})\n"
+        "from gatectl.gateway import ChildSpec, Stdio, SubprocessGateway\n"
+        "os.close(0)\n"
+        "code = 'import sys; open(sys.argv[1], \"w\").close()'\n"
+        "spec = ChildSpec((sys.executable, '-c', code, sys.argv[1]), stdin=Stdio.DEVNULL,\n"
+        "                 stdout=Stdio.DEVNULL, stderr=Stdio.DEVNULL, own_group=True, gated=True)\n"
+        "child = SubprocessGateway().start(spec)\n"
+        "child.release()\n"
+        "sys.exit(child.wait(timeout=60))\n"
+    )
+    done = subprocess.run(
+        [PY, "-I", "-c", helper, str(ran)],
+        capture_output=True,
+        timeout=120,
+        check=False,
+        env={"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path)},
+    )
+    assert done.returncode == 0, done.stderr
+    assert ran.exists()

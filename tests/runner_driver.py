@@ -1,9 +1,9 @@
 """A stand-in for a gatectl process that runs one check and kills itself at a chosen phase.
 
 Usage: ``python runner_driver.py <dir> <phase> <leader>`` where ``phase`` is one of the runner's
-phases (``started``, ``swept``, ``done_sent``, ``reaped``) or ``never``, and ``leader`` is
-``sleep`` (a leader and a grandchild that both sleep) or ``straggler`` (the leader exits at once
-and leaves a sleeping grandchild behind). The pids are written to ``<dir>``.
+phases (``spawned``, ``started``, ``swept``, ``done_sent``, ``reaped``) or ``never``, and
+``leader`` is ``sleep`` (a leader and a grandchild that both sleep) or ``straggler`` (the
+leader exits at once and leaves a sleeping grandchild behind). The pids are written to ``<dir>``.
 
 At ``swept`` and ``done_sent`` a decoy is first put into the check's own process group (the
 leader is still an unreaped zombie there, so the group still exists): a watchdog that was told

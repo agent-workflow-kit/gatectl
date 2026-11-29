@@ -269,7 +269,7 @@ class _Run:
             except _NoLifeline:
                 return  # the finally below kills and reaps the child that just started
             try:
-                self.child.release()
+                self.child.release(max(0.0, self.t0 + spec.timeout - time.monotonic()))
             except OSError as e:
                 if e.filename == spec.argv[0]:  # the program could not be executed
                     self.missing = e.errno in _MISSING_ERRNOS
