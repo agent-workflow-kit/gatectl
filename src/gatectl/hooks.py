@@ -19,9 +19,8 @@ The job is one frame: ``GATECTL-HOOKS 1 <n>\\n`` followed by ``n`` bytes of JSON
 travels in the job only, never in argv or the environment; the hook's directory is created by
 the supervisor, so its ``owner`` file names the supervisor (what ``reconcile`` checks).
 
-Seams: ``post-outcome`` and ``post-state-change`` are wired by the issues that fire them
-(TODO(#31)); they build a ``HookEvent`` and call ``run_hooks`` (``async: false``) or
-``start_detached`` (``async: true``).
+``post-outcome`` and ``post-state-change`` are fired by ``gatectl.posthooks`` (``outcome`` and
+``set``): ``run_hooks`` for ``async: false`` hooks, ``start_detached`` for ``async: true`` ones.
 """
 
 from __future__ import annotations

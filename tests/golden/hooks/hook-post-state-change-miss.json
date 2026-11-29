@@ -1,0 +1,1 @@
+{"tool":"gatectl","hook":"post-state-change","object_type":"policy","object_id":"p","repo":null,"scope":"*","state":"shadow","previous_state":"enforced","cause":"miss","actor":"auto:bot","decision_id":"gd-4k2m7q5x3a2b"}

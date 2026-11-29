@@ -331,12 +331,15 @@ def test_other_yaml_errors_never_echo_file_text(tmp_path: Path, text: str) -> No
     assert CANARY not in _exc_text(info.value)
 
 
-def test_yaml_error_names_the_file_and_the_position(tmp_path: Path) -> None:
+def test_yaml_error_names_the_explicit_file_by_fixed_text_and_the_position(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "c.yaml"
     path.write_text("a: 1\nb: [\n", encoding="utf-8")
     with pytest.raises(errors.ConfigInvalidError) as info:
         load_config(str(path), environ={})
-    assert "c.yaml" in info.value.message
+    assert "c.yaml" not in info.value.message
+    assert info.value.message.startswith("the --config file: ")
     assert "line" in info.value.message
 
 
