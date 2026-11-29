@@ -1,0 +1,70 @@
+# Example 3 of 3: an agent-backed gate (rule checks first, then a Claude session).
+#
+# An agent check asks a Claude session, run through claude-session in a required sandbox, to
+# apply the written instruction to the input. It can only TIGHTEN a decision: an allow below
+# `threshold` confidence becomes escalate, and script and rule checks always run first.
+# It needs claude-session installed and on gatectl's search path (or an absolute `session_cmd`
+# in your config); without it `gatectl validate` reports `session_cmd_unresolved`, and an agent
+# check that cannot start escalates, never allows. gatectl itself reads no credentials.
+#
+# SHAPE. This models a `respond-auto` gate on a `pre-push` hook: the input carries the pull
+# request, the head revision, a diff digest and three flags the caller derived from trusted data.
+#
+# STATE. `shadow`: runs and records, never blocks. Enforce later, as a human, with
+# `gatectl set respond-auto enforced --repo <id>`. Agent checks are billed model runs, so watch
+# `gatectl stats` before enforcing.
+#
+# INPUT. `repo`, `pr` and `head_sha` together are the REVISION KEY: the decision is bound to the
+# exact head it saw, so push a new head and the gate decides again (the agent cache is keyed on
+# the input too).
+#
+# HOOK. Wire it as a `pre-` hook of the calling tool, with a hook timeout at least 30 s above
+# gatectl's --timeout (an agent run can end up to 28 s after its deadline):
+#
+#   hooks:
+#     pre-push:
+#       - cmd: "gatectl check respond-auto --timeout 300"
+#         timeout: 360
+#
+# If the caller is claude-session itself (a `pre-launch` hook), set `exclude_kinds: [gate-check]`
+# on the hook, or gatectl's own agent sessions recurse. See README.md, "Using it as a hook", and
+# docs/interface.md, "Using gatectl as a hook" and "Agent checks". Run `gatectl validate`
+# before saving this file into your config.
+#
+# TRY IT (needs claude-session; a real model run):
+#   echo '{"repo": "example.com/org/repo", "pr": 7, "head_sha": "0123abcd",
+#          "diff_sha256": "ab12", "files_changed": 2, "additions": 10, "deletions": 3,
+#          "sensitive": false, "reads_third_party": false, "tainted": false}' \
+#     | gatectl check respond-auto
+
+policies:
+  respond-auto:
+    state: shadow
+    timeout: 300s
+    input:
+      require: [repo, pr, head_sha, diff_sha256, files_changed, sensitive, reads_third_party, tainted]
+      types:
+        repo: string
+        pr: integer
+        head_sha: string
+        diff_sha256: string
+        files_changed: integer
+        sensitive: boolean
+        reads_third_party: boolean
+        tainted: boolean
+        additions: integer
+        deletions: integer
+    checks:
+      # Never auto-handle a change the caller flagged: escalate to a human without a model run.
+      - {name: not-sensitive, type: rule, when: [{path: sensitive, op: eq, value: false}], then: allow, else: escalate}
+      - {name: not-tainted, type: rule, when: [{path: tainted, op: eq, value: false}], then: allow, else: escalate}
+      # The instruction is trusted configuration; the input it judges is untrusted.
+      - name: reviewer
+        type: agent
+        instruction: >-
+          Allow only a small, mechanical change whose description matches the diff.
+          Escalate if the change touches authentication, permissions or build scripts, or if
+          you are unsure.
+        threshold: 0.8
+        timeout: 240s
+        cache_ttl: 10m

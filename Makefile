@@ -35,4 +35,4 @@ mdlint:
 	uv run pymarkdown --config .pymarkdown.json scan -r --respect-gitignore .
 
 schemacheck:
-	uv run check-jsonschema --schemafile schemas/config.json config.example.yaml
+	uv run check-jsonschema --schemafile schemas/config.json config.example.yaml examples/*.yaml
