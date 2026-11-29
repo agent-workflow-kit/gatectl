@@ -1,6 +1,6 @@
 # gatectl: design
 
-Status: designed, 2026-11-10 (interface 0.1.0-design). [interface.md](interface.md) holds the normative rules; this document records the decisions, the reasoning and the internal structure, and links to the interface headings instead of restating them. The staged implementation plan is [plan.md](plan.md).
+Status: implemented, pre-1.0 (0.x); designed 2026-11-10. The human live and macOS runs (#36, #37) are still pending, so the interface is not declared stable. [interface.md](interface.md) holds the normative rules; this document records the decisions, the reasoning and the internal structure, and links to the interface headings instead of restating them. The staged implementation plan is [plan.md](plan.md).
 
 ## Role and layer
 
