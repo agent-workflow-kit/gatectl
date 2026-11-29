@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import IO
 
 import pytest
@@ -19,6 +20,7 @@ import pytest
 from gatectl import runner
 from gatectl.gateway import Child, ChildSpec, Stdio
 from gatectl.runner import RunSpec, run_process, run_script
+from tests.fake_gateway import FakeGateway, FakeResult
 from tests.proc_util import Tracker
 
 PY = sys.executable
@@ -67,6 +69,9 @@ class StuckChild:
         self.wait_exited_timeouts.append(timeout)
         return False
 
+    def release(self, timeout: float | None = None) -> None:
+        pass
+
     def signal_group(self, sig: int) -> None:
         self.signals.append(sig)
 
@@ -112,7 +117,7 @@ def test_an_unkillable_leader_is_never_reaped_and_its_watchdog_is_parked(
     assert gw.child is not None
     assert r.leader_unkilled and r.status == "timeout"
     assert gw.child.wait_calls == 0  # an unreaped leader keeps its group id
-    assert phases == ["started"]  # no sweep, no ``done``, no reap
+    assert phases == ["spawned", "started"]  # no sweep, no ``done``, no reap
     assert len(parked) == 1
     wd = parked[0]
     assert wd.stdin is not None and not wd.stdin.closed  # the lifeline stays open
@@ -206,3 +211,66 @@ def test_an_interrupt_while_registering_still_kills_and_reaps_everything(
             RunSpec(argv=(PY, "-c", "import time; time.sleep(60)"), env={}, cwd="/", timeout=10.0),
         )
     assert tracker.items and all(not tracker.alive(item.pid) for item in tracker.items)
+
+
+# --- the check is registered before it is released, and never runs without a lifeline ----------
+
+
+class _DeadWatchdogGateway:
+    """The watchdog is a program that has already exited when the check is started."""
+
+    def __init__(self, tracker: Tracker) -> None:
+        self._real = tracker.gateway()
+        self._first = True
+
+    def start(self, spec: ChildSpec) -> Child:
+        if self._first:
+            self._first = False
+            spec = ChildSpec(
+                (PY, "-c", "pass"),
+                stdin=Stdio.PIPE,
+                stdout=Stdio.DEVNULL,
+                stderr=Stdio.DEVNULL,
+                own_group=True,
+                cwd="/",
+                env={},
+            )
+            child = self._real.start(spec)
+            assert child.wait_exited(30)  # gone before the check exists: no race
+            return child
+        return self._real.start(spec)
+
+
+def test_a_check_without_a_lifeline_never_runs_its_program(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    sentinel = tmp_path / "ran"
+    code = f"open({str(sentinel)!r}, 'w').close()"
+    o = run_script(
+        _DeadWatchdogGateway(tracker),
+        argv=(PY, "-c", code),
+        payload=None,
+        timeout=20.0,
+        env={},
+        cwd="/",
+        kill_grace=0.3,
+        drain_grace=0.3,
+    )
+    assert (o.verdict, o.reason, o.detail) == ("escalate", "check_error", "not started")
+    assert not sentinel.exists()
+    assert all(not tracker.alive(item.pid) for item in tracker.items)
+
+
+def test_the_check_is_registered_with_the_watchdog_before_it_is_released() -> None:
+    gw = FakeGateway(script=lambda spec: FakeResult(running=not spec.gated))
+    r = run_process(
+        gw, RunSpec(argv=(PY, "-c", "pass"), env={}, cwd="/", timeout=5.0, capture_output=False)
+    )
+    assert r.status == "exited"
+    watchdog, check = gw.children
+    assert check.released
+    seen = check.first_child_stdin_at_release
+    assert seen is not None and seen.startswith(f"G {check.pid} ".encode())
+    # The release wait is bounded by the check's own timeout.
+    assert check.release_timeout is not None and 0 <= check.release_timeout <= 5.0
+    assert watchdog.stdin_written.endswith(b"done\n")
