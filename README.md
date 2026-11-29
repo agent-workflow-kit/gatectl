@@ -150,7 +150,7 @@ Agent checks also need Claude Code and, because they run in claude-session's req
 
 ## Environment variables
 
-These config keys can be set as `GATECTL_<KEY>`, nested keys joined with `__` (`GATECTL_DEFAULTS__TIMEOUT`): `defaults.timeout`, `defaults.script_timeout`, `defaults.record_reserve`, `agent.timeout`, `agent.cache_ttl`, `agent.max_parallel`, `agent.min_start_budget`, `retention.older_than`. Safety keys (`agent.sandbox`, `agent.permission_profile`, `agent.setting_sources`, `agent.env_allowlist`, `agent.threshold`, `agent.model`, `agent.input_max_bytes`, `defaults.input_max_bytes`), lists and structured config cannot be set from the environment. gatectl reads no credentials.
+These config keys can be set as `GATECTL_<KEY>`, nested keys joined with `__` (`GATECTL_DEFAULTS__TIMEOUT`): `defaults.timeout`, `defaults.script_timeout`, `defaults.record_reserve`, `agent.timeout`, `agent.cache_ttl`, `agent.max_parallel`, `agent.min_start_budget`, `retention.older_than`. Safety keys (`agent.sandbox`, `agent.permission_profile`, `agent.setting_sources`, `agent.env_allowlist`, `agent.threshold`, `agent.model`, `agent.input_max_bytes`, `agent.max_runs_per_hour`, `defaults.input_max_bytes`), lists and structured config cannot be set from the environment. gatectl reads no credentials.
 
 ## Install
 

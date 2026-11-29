@@ -192,6 +192,9 @@ def _racer(directory: str, index: int, limit: int, start_at: float, out: Any) ->
         except slots.RateLimited:
             verdict = "limited"
             break
+        except store.StoreBusyError:
+            time.sleep(0.01)  # load: retry as wait_for_slot does
+            continue
         if got is not None:
             slots.release(s, got)
             break

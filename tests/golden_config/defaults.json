@@ -22,7 +22,8 @@
     "cache_ttl": "10m",
     "max_parallel": 3,
     "min_start_budget": "30s",
-    "input_max_bytes": 65536
+    "input_max_bytes": 65536,
+    "max_runs_per_hour": null
   },
   "retention": {"older_than": null},
   "policies": {},
