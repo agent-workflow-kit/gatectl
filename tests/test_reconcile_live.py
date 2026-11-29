@@ -233,3 +233,45 @@ def test_a_second_concurrent_reconcile_reports_already_running_and_does_nothing(
     out, _ = first.communicate(timeout=30)
     assert first.returncode == 12 and b'"already_running":false' in out  # its list timed out
     assert meta(state_dir, "lease:reconcile") is None
+
+
+def test_a_real_hook_directory_left_by_a_sigkilled_supervisor_is_swept(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    state_dir: Path,
+    tracker: Tracker,
+) -> None:
+    hook_pid_file = tmp_path / "hook.pid"
+    doc = base_config()
+    doc["hooks"] = {
+        "post-decision": [
+            {"cmd": sleeper(hook_pid_file), "timeout": f"{SLEEP + 30}s", "async": False}
+        ]
+    }
+    cfg = config_file(tmp_path, doc)
+    check = spawn_check(tmp_path, tracker, cfg, "p", {"ci": "ok"})
+    assert check.wait(timeout=30) == 0  # the decision is recorded; its hook runs detached
+    running = hooked(tracker, hook_pid_file)
+
+    [name] = wait_for("one hook directory", lambda: _hook_dirs(state_dir))
+    directory = state_dir / "tmp" / name
+    assert (directory / "owner").exists() and (directory / "payload.json").exists()
+    locks = sorted(p.name for p in state_dir.rglob("hook-slot-*.lock"))
+    assert locks  # the supervisor holds one concurrency slot
+
+    os.kill(running.supervisor, 9)  # the exact recorded supervisor pid
+    for pid in running.all():
+        assert tracker.wait_dead(pid, 15.0)  # the lifeline watchdog killed the hook group
+    assert directory.is_dir()  # SIGKILL ran no cleanup: the real producer's tree is left
+
+    code, result, _ = reconcile(tmp_path, capsys, config=base_config())
+    assert code == 0
+    assert result["tmp_removed"] == 1
+    assert not directory.exists() and tmp_names(state_dir) == []
+    assert sorted(p.name for p in state_dir.rglob("hook-slot-*.lock")) == locks
+
+
+def _hook_dirs(state_dir: Path) -> list[str] | None:
+    names = [n for n in tmp_names(state_dir) if n.startswith("hook-") and ".lock" not in n]
+    ready = len(names) == 1 and (state_dir / "tmp" / names[0] / "owner").exists()
+    return names if ready else None
