@@ -67,6 +67,9 @@ class StuckChild:
         self.wait_exited_timeouts.append(timeout)
         return False
 
+    def release(self) -> None:
+        pass
+
     def signal_group(self, sig: int) -> None:
         self.signals.append(sig)
 
@@ -112,7 +115,7 @@ def test_an_unkillable_leader_is_never_reaped_and_its_watchdog_is_parked(
     assert gw.child is not None
     assert r.leader_unkilled and r.status == "timeout"
     assert gw.child.wait_calls == 0  # an unreaped leader keeps its group id
-    assert phases == ["started"]  # no sweep, no ``done``, no reap
+    assert phases == ["spawned", "started"]  # no sweep, no ``done``, no reap
     assert len(parked) == 1
     wd = parked[0]
     assert wd.stdin is not None and not wd.stdin.closed  # the lifeline stays open

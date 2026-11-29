@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import enum
 import os
+import select
 import subprocess
 import sys
 import time
@@ -28,6 +29,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import IO, Any, Protocol
+
+# How long ``release`` waits to learn whether the program was executed.
+_EXEC_WAIT = 10.0
 
 # Read size for ``read_capped``.
 _CHUNK = 64 * 1024
@@ -59,6 +63,9 @@ class ChildSpec:
     cwd: str | None = None
     # None: the environment of gatectl. Read-only, and kept out of repr (it may hold secrets).
     env: Mapping[str, str] | None = field(default=None, repr=False)
+    # Started gated: the child exists (it has a pid) but does not run ``argv`` until
+    # ``Child.release()``. If the caller dies first, the child ends without ever running it.
+    gated: bool = False
 
     def __reduce__(self) -> tuple[Any, ...]:
         # env is a MappingProxyType (unpicklable); rebuild through __init__ with a plain dict.
@@ -75,13 +82,14 @@ class ChildSpec:
                 env,
                 self.stdin_path,
                 self.new_session,
+                self.gated,
             ),
         )
 
     def __hash__(self) -> int:
         env = None if self.env is None else tuple(sorted(self.env.items()))
         streams = (self.stdin, self.stdout, self.stderr)
-        flags = (self.own_group, self.new_session, self.stdin_path)
+        flags = (self.own_group, self.new_session, self.stdin_path, self.gated)
         return hash((self.argv, streams, flags, self.cwd, env))
 
     def __init__(
@@ -96,6 +104,7 @@ class ChildSpec:
         env: Mapping[str, str] | None = None,
         stdin_path: str | None = None,
         new_session: bool = False,
+        gated: bool = False,
     ) -> None:
         if isinstance(argv, str | bytes) or not isinstance(argv, Sequence):
             raise ValueError("argv must be a list or tuple of strings, never a shell string")
@@ -113,6 +122,8 @@ class ChildSpec:
             raise ValueError(f"own_group must be a bool, got {own_group!r}")
         if not isinstance(new_session, bool):
             raise ValueError(f"new_session must be a bool, got {new_session!r}")
+        if not isinstance(gated, bool):
+            raise ValueError(f"gated must be a bool, got {gated!r}")
         if (stdin is Stdio.FILE) != (stdin_path is not None) or (
             stdin_path is not None
             and (not isinstance(stdin_path, str) or not stdin_path or "\x00" in stdin_path)
@@ -140,6 +151,7 @@ class ChildSpec:
         object.__setattr__(self, "own_group", own_group)
         object.__setattr__(self, "stdin_path", stdin_path)
         object.__setattr__(self, "new_session", new_session)
+        object.__setattr__(self, "gated", gated)
         object.__setattr__(self, "cwd", cwd)
         object.__setattr__(self, "env", None if env is None else MappingProxyType(dict(env)))
 
@@ -154,6 +166,7 @@ def _rebuild_spec(
     env: dict[str, str] | None,
     stdin_path: str | None,
     new_session: bool,
+    gated: bool,
 ) -> ChildSpec:
     return ChildSpec(
         argv,
@@ -165,6 +178,7 @@ def _rebuild_spec(
         env=env,
         stdin_path=stdin_path,
         new_session=new_session,
+        gated=gated,
     )
 
 
@@ -200,6 +214,17 @@ class Child(Protocol):
         """
         ...
 
+    def release(self) -> None:
+        """Let a gated child run its program (``ChildSpec.gated``); a no-op for any other.
+
+        Call it once the child's group is known to whoever will end it if the caller dies.
+        Safe to call twice. If the program cannot be executed, raises the ``OSError`` that
+        ``start`` would have raised for an ungated child (``filename`` is ``argv[0]``); the
+        child is then ending and is still the caller's to reap. Any other ``OSError`` (``filename``
+        ``None``) means the child was already gone.
+        """
+        ...
+
     def signal_group(self, sig: int) -> None:
         """Signal the child's own process group by the pid captured at launch.
 
@@ -224,8 +249,13 @@ _STDIO = {Stdio.DEVNULL: subprocess.DEVNULL, Stdio.PIPE: subprocess.PIPE}
 
 
 class _Child:
-    def __init__(self, popen: subprocess.Popen[bytes], own_group: bool) -> None:
+    def __init__(self, popen: subprocess.Popen[bytes], own_group: bool, argv0: str) -> None:
         self._popen = popen
+        self._argv0 = argv0
+        # A gated child: the write end of its gate pipe and the read end of its status pipe,
+        # until released.
+        self._gate: int | None = None
+        self._status: int | None = None
         self._reaped = False  # reaped by someone else: the pid may be reused, never signal it
         self.pid = popen.pid
         self.own_group = own_group
@@ -234,13 +264,46 @@ class _Child:
         self.stderr = popen.stderr
 
     def poll(self) -> int | None:
-        return self._popen.poll()
+        code = self._popen.poll()
+        if code is not None:
+            self._close_gate()
+        return code
 
     def wait(self, timeout: float | None = None) -> int:
         try:
-            return self._popen.wait(timeout=timeout)
+            code = self._popen.wait(timeout=timeout)
         except subprocess.TimeoutExpired as e:
             raise TimeoutError(f"pid {self.pid} still running after {timeout} s") from e
+        self._close_gate()
+        return code
+
+    def release(self) -> None:
+        gate, status = self._gate, self._status
+        self._gate = self._status = None
+        if gate is None or status is None:
+            return
+        try:
+            try:
+                os.write(gate, _GO)
+            finally:
+                os.close(gate)
+            # The status pipe is close-on-exec in the child: EOF is a successful exec, bytes
+            # are the errno of a failed one. The wait is bounded; an exec never takes long.
+            ready, _, _ = select.select([status], [], [], _EXEC_WAIT)
+            data = os.read(status, 64) if ready else b""
+        finally:
+            os.close(status)
+        if data.strip().isdigit():
+            code = int(data)
+            raise OSError(code, os.strerror(code), self._argv0)
+
+    def _close_gate(self) -> None:
+        # Closing the gate without ``_GO`` is what tells a waiting gated child to end unrun.
+        gate, status = self._gate, self._status
+        self._gate = self._status = None
+        for fd in (gate, status):
+            if fd is not None:
+                os.close(fd)
 
     def wait_exited(self, timeout: float | None = None) -> bool:
         if self._popen.returncode is not None:
@@ -277,6 +340,38 @@ class SubprocessGateway:
     """The real gateway: ``subprocess.Popen`` with explicit streams and ``close_fds``."""
 
     def start(self, spec: ChildSpec) -> Child:
+        if spec.gated:
+            return self._start_gated(spec)
+        return self._start(spec, spec.argv, ())
+
+    def _start_gated(self, spec: ChildSpec) -> Child:
+        # All four ends are close-on-exec: only ``pass_fds`` hands the child its two.
+        gate_r, gate_w = os.pipe()
+        status_r, status_w = os.pipe()
+        try:
+            argv = (
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                GATE_SOURCE,
+                str(gate_r),
+                str(status_w),
+                _ctype_state(spec.env),
+                *spec.argv,
+            )
+            child = self._start(spec, argv, (gate_r, status_w))
+        except BaseException:
+            os.close(gate_w)
+            os.close(status_r)
+            raise
+        finally:
+            os.close(gate_r)
+            os.close(status_w)
+        child._gate, child._status = gate_w, status_r
+        return child
+
+    def _start(self, spec: ChildSpec, argv: Sequence[str], pass_fds: tuple[int, ...]) -> _Child:
         stdin_fd = -1
         stdin: int | None = _STDIO.get(spec.stdin)
         if spec.stdin is Stdio.FILE:
@@ -287,11 +382,12 @@ class SubprocessGateway:
             stdin = stdin_fd
         try:
             popen = subprocess.Popen(
-                list(spec.argv),
+                list(argv),
                 stdin=stdin,
                 stdout=_STDIO[spec.stdout],
                 stderr=_STDIO[spec.stderr],
                 close_fds=True,
+                pass_fds=pass_fds,
                 shell=False,
                 cwd=spec.cwd,
                 env=None if spec.env is None else dict(spec.env),
@@ -301,7 +397,7 @@ class SubprocessGateway:
         finally:
             if stdin_fd >= 0:
                 os.close(stdin_fd)
-        return _Child(popen, spec.own_group or spec.new_session)
+        return _Child(popen, spec.own_group or spec.new_session, spec.argv[0])
 
 
 @dataclass(frozen=True)
@@ -332,6 +428,57 @@ def read_capped(stream: IO[bytes], cap: int) -> CappedRead:
             remaining = 0
             truncated = True
     return CappedRead(b"".join(kept), truncated)
+
+
+# --- the start gate -----------------------------------------------------------------------
+
+# The byte a caller writes to let a gated child run.
+_GO = b"G"
+
+# A gated child is started as ``python -I -S -c GATE_SOURCE <gate> <status> <ctype> <argv...>``
+# and waits on ``<gate>``, the read end of a pipe whose write end only the caller holds. It has
+# a pid (so the caller can register its group with the lifeline watchdog) but has run nothing
+# of ``argv`` yet: the caller writes ``G`` once registered, and the child execs ``argv`` as if
+# it had been started directly. EOF without ``G`` means the caller died first: the child ends
+# WITHOUT running the program, so a caller killed between the start and the registration leaves
+# nothing running.
+#
+# Before the exec it undoes what starting Python changed, so the program sees what a direct start
+# would give it: SIGPIPE and SIGXFSZ back to default (Python ignores both), the gate descriptor
+# closed, and LC_CTYPE as the caller meant it (Python's C-locale coercion sets it in an empty
+# environment; ``<ctype>`` is ``-`` for "was not set" or ``=`` plus the value). The status
+# descriptor is close-on-exec, so it reads as EOF to the caller once the exec succeeded; if the
+# exec fails the child writes the errno to it and exits 127.
+GATE_SOURCE = r"""
+import os, signal, sys
+
+fd, status, ctype, argv = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+for name in ("SIGPIPE", "SIGXFSZ"):
+    if hasattr(signal, name):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+try:
+    go = os.read(fd, 1)
+except OSError:
+    go = b""
+if go != b"G":
+    os._exit(1)
+os.close(fd)
+os.set_inheritable(status, False)
+if ctype == "-":
+    os.environ.pop("LC_CTYPE", None)
+else:
+    os.environ["LC_CTYPE"] = ctype[1:]
+try:
+    os.execvpe(argv[0], argv, os.environ)
+except OSError as e:
+    os.write(status, str(e.errno or 0).encode())
+    os._exit(127)
+"""
+
+
+def _ctype_state(env: Mapping[str, str] | None) -> str:
+    value = (os.environ if env is None else env).get("LC_CTYPE")
+    return "-" if value is None else "=" + value
 
 
 # --- the lifeline watchdog ----------------------------------------------------------------

@@ -52,6 +52,7 @@ class FakeChild:
         self.signals: list[int] = []
         self._exit_code: int | None = None if result.running else result.returncode
         self.reaped = False  # set by poll()/wait(); a reaped child no longer takes signals
+        self.released = False  # ``release()`` was called (a gated child may now run)
 
     @property
     def stdin_written(self) -> bytes:
@@ -77,6 +78,9 @@ class FakeChild:
     def wait_exited(self, timeout: float | None = None) -> bool:
         """True once the child exited (without reaping it); False while it is running."""
         return self._exit_code is not None
+
+    def release(self) -> None:
+        self.released = True
 
     def signal_group(self, sig: int) -> None:
         if not self.own_group:
