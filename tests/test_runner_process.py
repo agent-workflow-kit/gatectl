@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -188,13 +189,62 @@ def test_timeout_terminates_a_child_that_honours_sigterm_without_waiting_the_gra
     assert time.monotonic() - started < 20
 
 
-def test_timeout_kills_a_child_that_ignores_sigterm_after_the_grace(tracker: Tracker) -> None:
-    code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+def once_exist(*paths: Path) -> Callable[[], bool]:
+    """A ``cancel`` that fires once every ready file exists: it ends a run only after the child
+    has finished its setup, so no test depends on a child starting within a fixed time."""
+    return lambda: all(p.exists() for p in paths)
+
+
+def test_cancel_kills_a_child_that_ignores_sigterm_after_the_grace(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    code = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').close()\n"
+        "time.sleep(60)\n"
+    )
+    fired: list[float] = []
+
+    def cancel() -> bool:
+        if once_exist(ready)():
+            fired.append(time.monotonic())
+            return True
+        return False
+
+    r = run(tracker, spec(code, str(ready), timeout=60.0, kill_grace=0.5), cancel=cancel)
+    assert (r.status, r.signal) == ("cancelled", 9)
+    assert time.monotonic() - fired[0] >= 0.45  # the grace elapsed before the SIGKILL
+
+
+def test_real_timeout_sends_sigterm_then_sigkill_after_the_grace_and_sweeps_the_group(
+    tracker: Tracker, tmp_path: Path
+) -> None:
+    # The one test that ends a run through the real ``timeout`` deadline. The bound is generous
+    # so a loaded machine starts the children long before it fires; the ready files are
+    # asserted so a child that never started is reported as that, not as a wrong signal.
+    code = (
+        "import os, signal, sys, time\n"
+        "d = sys.argv[1]\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "if os.fork() == 0:\n"
+        "    open(d + '/gc', 'w').write(str(os.getpid()))\n"
+        "    time.sleep(60)\n"
+        "    os._exit(0)\n"
+        "open(d + '/leader', 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
     started = time.monotonic()
-    r = run(tracker, spec(code, timeout=0.3, kill_grace=0.5))
+    r = run(tracker, spec(code, str(tmp_path), timeout=8.0, kill_grace=0.5))
     elapsed = time.monotonic() - started
+    pids = [read_pid(tmp_path / n, timeout=1.0) for n in ("leader", "gc")]
+    for pid in pids:
+        tracker.track_pid(pid)
     assert (r.status, r.signal) == ("timeout", 9)
-    assert 0.8 <= elapsed < 15  # timeout + grace, not earlier
+    assert elapsed >= 8.0 + 0.45  # the deadline, then the grace, never earlier
+    for pid in pids:
+        assert tracker.wait_dead(pid, 5.0), "the group sweep left a process behind"
 
 
 def test_timeout_leaves_no_process_behind_including_a_grandchild_ignoring_sigterm(
@@ -216,7 +266,8 @@ def test_timeout_leaves_no_process_behind_including_a_grandchild_ignoring_sigter
     result: list[RunResult] = []
 
     def go() -> None:
-        result.append(run(tracker, spec(code, marker, timeout=1.0, kill_grace=0.4)))
+        cancel = once_exist(tmp_path / "gc", tmp_path / "leader")
+        result.append(run(tracker, spec(code, marker, timeout=60.0, kill_grace=0.4), cancel=cancel))
 
     import threading
 
@@ -224,9 +275,9 @@ def test_timeout_leaves_no_process_behind_including_a_grandchild_ignoring_sigter
     t.start()
     gc = read_pid(tmp_path / "gc")
     tracker.track_pid(gc, cmdline_contains=marker.encode())
-    t.join(30)
+    t.join(60)
     assert not t.is_alive()
-    assert result[0].status == "timeout"
+    assert result[0].status == "cancelled"
     assert tracker.wait_dead(gc, 5), "the grandchild survived the group kill"
 
 
@@ -534,8 +585,9 @@ def test_timeout_without_capture_still_ends_the_whole_group(
         "    time.sleep(60)\n"
         "time.sleep(60)"
     )
-    r = run(tracker, spec(code, timeout=1.0, capture_output=False))
-    assert r.status == "timeout"
+    cancel = once_exist(tmp_path / "leader", tmp_path / "gc")
+    r = run(tracker, spec(code, timeout=60.0, capture_output=False), cancel=cancel)
+    assert r.status == "cancelled"
     for name in ("leader", "gc"):
         pid = read_pid(tmp_path / name)
         tracker.track_pid(pid)
