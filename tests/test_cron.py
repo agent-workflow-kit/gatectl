@@ -443,3 +443,132 @@ def test_a_log_write_failure_never_fails_the_command(monkeypatch: pytest.MonkeyP
 
 def test_home_constant_is_what_the_helpers_use() -> None:
     assert HOME in PATH_LINE
+
+
+# --- round-1 review fixes -----------------------------------------------------------------
+
+NO_CRONTAB_FORMS = [
+    b"no crontab for tester\n",
+    b"crontab: no crontab for tester\n",
+    b"no crontab for tester",
+]
+
+
+@pytest.mark.parametrize("stderr", NO_CRONTAB_FORMS)
+def test_only_the_whole_no_crontab_message_means_no_crontab(stderr: bytes) -> None:
+    fake = FakeCrontab(list_result=FakeResult(returncode=1, stderr=stderr))
+    run(fake, "install")
+    assert fake.writes == 1
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr"),
+    [
+        (1, b"cannot open /var/spool: Permission denied; no crontab for u could be read\n"),
+        (1, b"no crontab for u\nsomething else\n"),
+        (1, b"error: no crontab for u\n"),
+        (2, b"no crontab for u\n"),
+        (1, b""),
+    ],
+)
+def test_a_failed_list_that_only_mentions_no_crontab_is_a_failure(code: int, stderr: bytes) -> None:
+    fake = FakeCrontab(b"mine\n", list_result=FakeResult(returncode=code, stderr=stderr))
+    with pytest.raises(FailedError) as info:
+        run(fake, "install")
+    assert info.value.exit_code == 12
+    assert fake.writes == 0
+    assert fake.table() == b"mine\n"
+
+
+class _BrokenStream:
+    def read(self, size: int = -1) -> bytes:
+        raise OSError("SECRET-CANARY")
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_failed_drain_of_the_list_output_is_a_failure_not_an_empty_table(stream: str) -> None:
+    fake = FakeCrontab(b"mine\n")
+    inner = fake.gateway
+
+    class Breaking:
+        def start(self, spec: Any) -> Any:
+            child = inner.start(spec)
+            if spec.argv[1:] == ("-l",):
+                setattr(child, stream, _BrokenStream())
+            return child
+
+    with pytest.raises(FailedError) as info:
+        cron.run(context("install"), cron.Env(gateway=Breaking(), environ=environ()))
+    assert info.value.exit_code == 12
+    assert "SECRET-CANARY" not in info.value.message
+    assert fake.writes == 0
+
+
+def test_the_dry_run_text_keeps_one_entry_per_line() -> None:
+    fake = FakeCrontab(b"mine\n")
+    text = run(fake, "install", dry_run=True).text
+    assert text.split("\n") == [
+        "cron install (dry run): would write the block (3 entries)",
+        PATH_LINE,
+        RECONCILE,
+        PRUNE,
+    ]
+    assert "�" not in text
+
+
+def test_the_dry_run_text_sanitizes_each_line_on_its_own() -> None:
+    fake = FakeCrontab(b"mine\n")
+    text = run(fake, "install", dry_run=True, env={"HOME": "/home/a b"}).text
+    lines = text.split("\n")
+    assert len(lines) == 4
+    assert lines[1] == "PATH=/home/a\ufffdb/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+
+def test_a_replaced_block_that_ends_the_table_without_a_newline_still_ends_with_one() -> None:
+    fake = FakeCrontab(f"a\n{START}\nPATH=/old\n{END}".encode())
+    run(fake, "install")
+    assert table(fake) == f"a\n{BLOCK}"
+
+
+def test_a_write_timeout_says_the_old_table_may_still_be_in_place() -> None:
+    fake = FakeCrontab(write_result=FakeResult(running=True))
+    with pytest.raises(FailedError) as info:
+        cron.run(
+            context("install"),
+            cron.Env(gateway=fake.gateway, environ=environ(), timeout=0.2),
+        )
+    assert info.value.message == (
+        "crontab did not finish in time; the old table may still be in place"
+    )
+
+
+def test_a_read_timeout_says_nothing_was_changed() -> None:
+    fake = FakeCrontab(list_result=FakeResult(running=True))
+    with pytest.raises(FailedError) as info:
+        cron.run(
+            context("install"),
+            cron.Env(gateway=fake.gateway, environ=environ(), timeout=0.2),
+        )
+    assert info.value.message == "crontab did not finish in time; nothing was changed"
+
+
+@pytest.mark.parametrize("value", [v for v in UNSAFE if v.startswith("/") and ":" not in v][:3])
+def test_a_dry_run_uninstall_never_needs_the_values(value: str) -> None:
+    fake = FakeCrontab(BLOCK.encode())
+    result = run(fake, "uninstall", dry_run=True, env={"HOME": value})
+    assert result.payload["changed"] is True
+    assert fake.writes == 0
+
+
+@pytest.mark.parametrize("value", ["/home/a\n* * * * * pwn", "relative", ""])
+def test_a_dry_run_install_with_an_unsafe_home_is_refused_before_any_crontab_call(
+    value: str,
+) -> None:
+    fake = FakeCrontab(b"mine\n")
+    with pytest.raises(UsageError) as info:
+        run(fake, "install", dry_run=True, env={"HOME": value})
+    assert info.value.exit_code == 2
+    assert fake.gateway.calls == []

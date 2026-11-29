@@ -24,6 +24,7 @@ same block, so every byte here is fixed by that contract.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import threading
 import time
@@ -49,7 +50,7 @@ MAX_TABLE = 1024 * 1024  # a crontab larger than this is not edited
 MAX_VALUE = 1024  # characters of HOME or XDG_STATE_HOME
 CALL_TIMEOUT = 30.0  # seconds for one crontab call
 _STDERR_CAP = 4096
-_NO_CRONTAB = b"no crontab"
+_NO_CRONTAB = re.compile(r"(?:crontab: )?no crontab for \S+")  # Vixie and cronie wording
 _MARKER_TRAIL = " \t\r"
 _FORBIDDEN = frozenset("\"'\\`$%")
 
@@ -160,6 +161,8 @@ def _install(table: str, entries: list[str]) -> str:
     span = _span(lines)
     if span is not None:
         lines[span[0] : span[1] + 1] = block
+        if lines[-1] != "":  # the old end marker was the unterminated last line
+            lines.append("")
         return "\n".join(lines)
     if table and not table.endswith("\n"):
         table += "\n"
@@ -178,7 +181,9 @@ def _uninstall(table: str) -> str:
 # --- crontab -----------------------------------------------------------------------------
 
 
-def _call(env: Env, args: tuple[str, ...], stdin: bytes | None) -> tuple[int, bytes, bytes, bool]:
+def _call(
+    env: Env, args: tuple[str, ...], stdin: bytes | None, timeout_message: str
+) -> tuple[int, bytes, bytes, bool]:
     """Run ``crontab args``; returns (exit code, stdout, stderr, stdout truncated).
 
     ``stdin`` is written and closed by a thread, and both outputs are read by threads, so a full
@@ -213,7 +218,11 @@ def _call(env: Env, args: tuple[str, ...], stdin: bytes | None) -> tuple[int, by
         code = child.wait(timeout=max(0.0, deadline - time.monotonic()))
     except TimeoutError:
         _kill(child)
-        raise FailedError("crontab did not finish in time; nothing was changed") from None
+        raise FailedError(timeout_message) from None
+    if (child.stdout is not None and "out" not in out) or (
+        child.stderr is not None and "err" not in out
+    ):  # a stream that could not be read is not an empty one
+        raise FailedError("cannot read crontab's output; nothing was changed")
     got = out.get("out")
     return code, got.data if got else b"", out["err"].data if "err" in out else b"", bool(
         got and got.truncated
@@ -254,9 +263,12 @@ def _kill(child: Child) -> None:
 
 
 def _read(env: Env) -> str:
-    code, out, err, truncated = _call(env, ("-l",), None)
+    code, out, err, truncated = _call(
+        env, ("-l",), None, "crontab did not finish in time; nothing was changed"
+    )
     if code != 0:
-        if _NO_CRONTAB in err.lower():  # the user has no crontab yet
+        # the user has no crontab yet: exit 1 and that one message, nothing else
+        if code == 1 and _NO_CRONTAB.fullmatch(err.decode("utf-8", "replace").strip()):
             return ""
         raise FailedError("crontab -l failed; nothing was changed")
     if truncated:
@@ -265,7 +277,12 @@ def _read(env: Env) -> str:
 
 
 def _write(env: Env, text: str) -> None:
-    code, _, _, _ = _call(env, ("-",), text.encode("utf-8", "surrogateescape"))
+    code, _, _, _ = _call(
+        env,
+        ("-",),
+        text.encode("utf-8", "surrogateescape"),
+        "crontab did not finish in time; the old table may still be in place",
+    )
     if code != 0:
         raise FailedError("crontab refused the new table; the old one may still be in place")
 
@@ -274,21 +291,21 @@ def _write(env: Env, text: str) -> None:
 
 
 def _text(action: str, dry: bool, changed: bool, entries: list[str], table: str) -> str:
+    """One sanitized line per output line, so the entries of a dry run keep their line breaks."""
     label = f"cron {action}{' (dry run)' if dry else ''}"
+    lines: list[str]
     if action == "install":
         if not changed:
-            line = f"{label}: the block is already current"
+            lines = [f"{label}: the block is already current"]
         elif dry:
-            line = f"{label}: would write the block ({len(entries)} entries)"
+            lines = [f"{label}: would write the block ({len(entries)} entries)", *entries]
         else:
-            line = f"{label}: wrote the block ({len(entries)} entries)"
-        if dry and changed:
-            line += "\n" + "\n".join(entries)
+            lines = [f"{label}: wrote the block ({len(entries)} entries)"]
     elif not changed:
-        line = f"{label}: no block to remove"
+        lines = [f"{label}: no block to remove"]
     else:
-        line = f"{label}: {'would remove' if dry else 'removed'} the block"
-    return sanitize(line, 4096)
+        lines = [f"{label}: {'would remove' if dry else 'removed'} the block"]
+    return "\n".join(sanitize(line, 4096) for line in lines)
 
 
 def _log(action: str, changed: bool, failed: bool = False) -> None:

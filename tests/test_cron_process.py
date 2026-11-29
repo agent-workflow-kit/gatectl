@@ -10,12 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from gatectl import cron
 from gatectl.errors import FailedError
-from gatectl.gateway import ChildSpec, Stdio, SubprocessGateway
+from gatectl.gateway import Child, ChildSpec, Stdio, SubprocessGateway
 from tests import crontab_guard, golden
 from tests.command_util import CANARY, config_file, rule, run
 from tests.command_util import isolate as _isolate
 from tests.cron_util import PATH_LINE, PRUNE, RECONCILE, START, block
+from tests.cron_util import context as cron_context
+from tests.proc_util import Tracker, read_pid
 
 FAKE = crontab_guard.FAKE_DIR / "crontab"
 
@@ -63,6 +66,73 @@ def test_the_real_crontab_is_refused_at_the_gateway() -> None:
 
 def test_the_guard_is_installed_on_every_test() -> None:
     assert SubprocessGateway.start.__qualname__.endswith("guarded_start.<locals>.start")
+
+
+def _real_crontab_dir(tmp_path: Path) -> Path:
+    """A directory holding an executable named crontab that is not the fake."""
+    real = tmp_path / "realbin"
+    real.mkdir()
+    program = real / "crontab"
+    program.write_text("#!/bin/sh\nexit 0\n")
+    program.chmod(0o755)
+    return real
+
+
+def _fake_first(real: Path) -> str:
+    return f"{crontab_guard.FAKE_DIR}{os.pathsep}{real}"
+
+
+def _guard_spec(argv: tuple[str, ...], env: dict[str, str] | None) -> ChildSpec:
+    return ChildSpec(argv, stdin=Stdio.DEVNULL, stdout=Stdio.PIPE, stderr=Stdio.PIPE, env=env)
+
+
+def test_the_guard_uses_the_default_path_when_the_env_has_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(os, "defpath", str(_real_crontab_dir(tmp_path)))
+    assert not crontab_guard.is_fake(_spec("crontab", env={}))
+
+
+def test_the_guard_accepts_an_env_whose_search_finds_nothing(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    for path in ("", str(empty), "relative/dir"):
+        assert crontab_guard.is_fake(_spec("crontab", env={"PATH": path}))
+
+
+def test_the_guard_ignores_empty_and_relative_path_entries(tmp_path: Path) -> None:
+    real = _real_crontab_dir(tmp_path)
+    env = {"PATH": f":relative:{real}"}
+    assert not crontab_guard.is_fake(_spec("crontab", env=env))
+    assert crontab_guard.is_fake(_spec("crontab", env={"PATH": _fake_first(real)}))
+
+
+def test_the_guard_refuses_a_crontab_behind_a_wrapper(tmp_path: Path) -> None:
+    real = _real_crontab_dir(tmp_path)
+    bad = {"PATH": f"{real}{os.pathsep}/usr/bin"}
+    good = {"PATH": _fake_first(real)}
+    wrapped = ("env", "crontab", "-l")
+    assert not crontab_guard.is_fake(_guard_spec(wrapped, bad))
+    assert crontab_guard.is_fake(_guard_spec(wrapped, good))
+    assert not crontab_guard.is_fake(_guard_spec(("nice", f"{real}/crontab", "-l"), good))
+
+
+def test_the_guard_refuses_a_shell_command_that_names_crontab(tmp_path: Path) -> None:
+    real = _real_crontab_dir(tmp_path)
+    bad = {"PATH": f"{real}{os.pathsep}/usr/bin"}
+    good = {"PATH": _fake_first(real)}
+    for script in ("crontab -l", "echo x; crontab -", f"{real}/crontab -l"):
+        assert not crontab_guard.is_fake(_guard_spec(("sh", "-c", script), bad)), script
+    assert crontab_guard.is_fake(_guard_spec(("sh", "-c", "crontab -l"), good))
+    assert crontab_guard.is_fake(_guard_spec(("sh", "-c", "echo mycrontabs"), bad))
+
+
+def test_the_gateway_refuses_a_wrapped_real_crontab(tmp_path: Path) -> None:
+    real = _real_crontab_dir(tmp_path)
+    spec = _guard_spec(("env", "crontab", "-l"), {"PATH": str(real)})
+    with pytest.raises(crontab_guard.RealCrontabTouched):
+        SubprocessGateway().start(spec)
+    crontab_guard.ATTEMPTS.clear()
 
 
 def test_the_fake_refuses_without_its_state_variable() -> None:
@@ -211,3 +281,61 @@ def test_a_hostile_me_name_never_reaches_output_log_or_audit(
 def test_the_helper_block_matches_the_guarded_install() -> None:
     assert block()[1] == PATH_LINE
     assert FailedError.exit_code == 12
+
+
+# --- round-1 review fixes ------------------------------------------------------------------
+
+
+def test_uninstalling_a_table_that_is_only_the_block_writes_an_empty_table_with_dash(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    crontab_only_fake: Path,
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    crontab_only_fake.write_text("\n".join(block()) + "\n")
+    assert run(capsys, ["cron", "uninstall"])[0] == 0
+    assert crontab_only_fake.read_bytes() == b""
+    assert calls(crontab_only_fake) == [["-l"], ["-"]]  # never `crontab -r`
+
+
+class _WaitsForTheSentinel:
+    """The real gateway; start() returns only once the hung fake wrote its pid file, and the
+    pid is recorded for the tracker, so the timeout clock starts after the program is running."""
+
+    def __init__(self, state: Path, tracker: Tracker) -> None:
+        self.state = state
+        self.tracker = tracker
+        self.pid: int | None = None
+
+    def start(self, spec: ChildSpec) -> Child:
+        child = SubprocessGateway().start(spec)
+        self.tracker.track_child(child.pid)
+        self.pid = read_pid(Path(str(self.state) + ".pid"))
+        assert self.pid == child.pid
+        return child
+
+
+@pytest.mark.parametrize("seed", [None, b"mine\n"])
+def test_a_hung_crontab_through_the_real_gateway_is_killed_and_the_table_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+    crontab_only_fake: Path,
+    tracker: Tracker,
+    seed: bytes | None,
+) -> None:
+    monkeypatch.setenv("GATECTL_FAKE_CRONTAB_FAIL", "hang")
+    if seed is not None:
+        crontab_only_fake.write_bytes(seed)
+    gateway = _WaitsForTheSentinel(crontab_only_fake, tracker)
+    with pytest.raises(FailedError) as info:
+        cron.run(
+            cron_context("install"),
+            cron.Env(gateway=gateway, environ={"HOME": "/home/example"}, timeout=0.5),
+        )
+    assert info.value.exit_code == 12
+    assert gateway.pid is not None
+    assert tracker.wait_dead(gateway.pid)
+    if seed is None:
+        assert not crontab_only_fake.exists()
+    else:
+        assert crontab_only_fake.read_bytes() == seed

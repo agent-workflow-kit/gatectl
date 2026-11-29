@@ -10,7 +10,7 @@ This program never reads, writes or runs anything outside that one file and its 
 Supported: ``-l`` (print; exit 1 with "no crontab for <user>" on stderr when there is none) and
 ``-`` (replace from stdin). Every call appends its argv as one JSON line to ``<state>.calls``.
 ``GATECTL_FAKE_CRONTAB_FAIL`` is ``list`` or ``write`` (exit 1 with a message that quotes a
-canary), ``hang`` (sleeps) or unset.
+canary), ``hang`` (writes its pid to ``<state>.pid``, then sleeps) or unset.
 """
 
 import json
@@ -29,6 +29,11 @@ with open(state + ".calls", "a", encoding="utf-8") as log:
 fail = os.environ.get("GATECTL_FAKE_CRONTAB_FAIL", "")
 args = sys.argv[1:]
 if fail == "hang":
+    # The sentinel: the pid file appears (atomically) only once the program is running, so a
+    # test can wait for it instead of guessing how long the start takes.
+    with open(state + ".pid.new", "w", encoding="ascii") as f:
+        f.write(str(os.getpid()))
+    os.replace(state + ".pid.new", state + ".pid")
     time.sleep(600)
 if args == ["-l"]:
     if fail == "list":
