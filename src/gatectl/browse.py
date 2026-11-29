@@ -1,8 +1,9 @@
 """``gatectl browse``: a read-only terminal view of decisions and track records.
 
 interface.md, TUI. The data comes from the same functions as ``decisions``, ``show`` and ``stats``
-(``history.list_decisions``, ``history.load``, ``statscmd.build_records``) with the same filters, and
-is rendered with the same line functions, so the three commands and the screen cannot disagree.
+(``history.list_decisions``, ``history.load``, ``statscmd.build_records``) with the same
+filters, and is rendered with the same line functions, so the three commands and the screen
+cannot disagree.
 Every read opens ``state.db`` read-only (``open_store(create=False)``) and closes it again: nothing
 is created, migrated or written, and nothing is held open while the user reads.
 
@@ -201,7 +202,7 @@ def _draw(screen: Any, view: View) -> None:
 
 
 def run_loop(screen: Any, view: View, source: Source, trap: signals.Trap) -> None:
-    """Draw, read a key, act; return on quit. Raises ``Terminated`` once a handled signal arrived."""
+    """Draw, read a key, act; return on quit. Raises ``Terminated`` after a handled signal."""
     import curses
 
     screen.timeout(POLL_MS)

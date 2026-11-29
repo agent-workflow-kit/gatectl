@@ -69,8 +69,8 @@ def test_browse_draws_quits_on_q_and_refuses_a_pipe(
         tracker.track_child(proc.pid)
         os.close(slave)
         slave = -1
-        shown = _read_until(master, b"PR-4242", 30)
-        assert b"PR-4242" in shown
+        shown = _read_until(master, did(1).encode(), 30)
+        assert did(1).encode() in shown
         os.write(master, b"q")
         assert proc.wait(timeout=30) == 0
         rest = _read_until(master, b"\x1b[?1049l", 5)  # the terminal is restored (rmcup)

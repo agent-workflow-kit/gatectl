@@ -106,7 +106,11 @@ def test_stats_is_the_text_of_stats_for_the_same_filters(
     capsys: pytest.CaptureFixture[str], config: str, state_dir: Path
 ) -> None:
     seed(state_dir)
-    for flags, kw in (([], {}), (["--policy", "p"], {"policy": "p"}), (["--repo", REPO], {"repo": REPO})):
+    for flags, kw in (
+        ([], {}),
+        (["--policy", "p"], {"policy": "p"}),
+        (["--repo", REPO], {"repo": REPO}),
+    ):
         expected = out_of(capsys, "stats", "--config", config, *flags).split("\n")
         assert browse.Source.open(ns(**kw), config).stats() == expected
 
@@ -205,8 +209,11 @@ class Screen:
 def run(screen: Screen, config: str, **kw: Any) -> None:
     source = browse.Source.open(ns(**kw), config)
     rows, truncated = source.rows()
-    view = browseview.View(rows=[browseview.Row(r.decision_id, r.line) for r in rows],
-                           truncated=truncated, header=source.header)
+    view = browseview.View(
+        rows=[browseview.Row(r.decision_id, r.line) for r in rows],
+        truncated=truncated,
+        header=source.header,
+    )
     trap = signals.Trap()
     browse.run_loop(screen, view, source, trap)
 
@@ -290,7 +297,8 @@ def test_detail_of_a_pruned_decision_is_a_status_not_a_crash(config: str, state_
     source = browse.Source.open(ns(), config)
     rows, _ = source.rows()
     view = browseview.View(
-        rows=[browseview.Row("gd-aaaaaaaaaaaa", "gone")] + [browseview.Row(r.decision_id, r.line) for r in rows],
+        rows=[browseview.Row("gd-aaaaaaaaaaaa", "gone")]
+        + [browseview.Row(r.decision_id, r.line) for r in rows],
         truncated=False,
         header="h",
     )
