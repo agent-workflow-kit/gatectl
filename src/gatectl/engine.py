@@ -44,6 +44,7 @@ that starts after the descriptors are pointed at ``/dev/null`` (``Result.after_d
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -323,6 +324,7 @@ class _Run:
     decision_id: str | None = None
     script_n: int = 0
     trap: signals.Trap | None = None
+    committed: bool = False  # the decision row is committed: a signal no longer undoes it
     out_of_budget: bool = False  # a script check was refused for want of budget (not its text)
     # (cache key, validated verdict, ttl) of fresh agent results, written once the decision is
     # recorded (the row names that decision as its producer).
@@ -397,7 +399,8 @@ def run(ctx: Context, env: Env) -> Result:
         ctx, env, loaded, name, policy, scope, fingerprint, resolved, raw, obj,
         deadline, reserve, list(scope.warnings),
     )  # fmt: skip
-    with signals.Trap() as trap:
+    with contextlib.ExitStack() as local:
+        trap = signals.install(local)  # outlives this function under cli.main (signals.holding)
         state.trap = trap
         try:
             repo = None if scope.scope == STAR else scope.scope
@@ -408,7 +411,7 @@ def run(ctx: Context, env: Env) -> Result:
             _log_terminated(name, scope.scope, stop)
             raise
         except Exception as exc:  # the state is known: shadow never blocks, enforced fails closed
-            if trap.is_set():  # a failure while stopping is not a decision either
+            if trap.is_set() and not state.committed:  # a failure while stopping is not a decision
                 stop = trap.terminated()
                 _log_terminated(name, scope.scope, stop)
                 raise stop from None
@@ -928,6 +931,7 @@ def _record(
 
         # No retry of mine around this: Store.transact retries only a lock never obtained.
         resolved, when = store.transact(body)
+        run.committed = True
         if resolved.state != "off":
             _write_cache(run, store, decision_id)
 

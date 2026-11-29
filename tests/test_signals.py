@@ -18,10 +18,10 @@ from typing import Any
 
 import pytest
 
-from gatectl import engine, inputs, rules, signals
+from gatectl import cli, engine, inputs, rules, signals, slots
 from gatectl import store as store_mod
 from tests.agent_util import Fake, agent_check, config
-from tests.check_util import REPO, isolate, log_lines, rows, write_input
+from tests.check_util import REPO, do_set, isolate, log_lines, rows, write_input
 from tests.command_util import config_file, run
 from tests.proc_util import Tracker, read_pid
 
@@ -161,36 +161,6 @@ def test_a_signal_during_a_script_check_stops_its_group_and_records_nothing(
     assert tracker.wait_dead(pid, 10.0) and tracker.wait_dead(kid, 10.0)
 
 
-def test_a_second_signal_changes_nothing_and_the_first_one_names_the_exit_code(
-    tmp_path: Path, tracker: Tracker
-) -> None:
-    pidfile = tmp_path / "pid"
-    script = tmp_path / "slow.py"
-    script.write_text(
-        f"import os, time\nopen({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(120)\n"
-    )
-    cfg = {
-        "policies": {
-            "p": {
-                "timeout": "100s",
-                "checks": [{"name": "s", "type": "script", "argv": [PY, str(script)]}],
-            }
-        }
-    }
-    proc = start(tmp_path, tracker, cfg)
-    pid = read_pid(pidfile)
-    tracker.track_pid(pid, cmdline_contains=b"slow.py")
-    os.kill(proc.pid, signal.SIGHUP)
-    try:
-        os.kill(proc.pid, signal.SIGINT)
-    except ProcessLookupError:  # already gone: fine
-        pass
-    code, out, err = finish(proc)
-    assert code == 128 + signal.SIGHUP or code == 128 + signal.SIGINT
-    assert b"Traceback" not in err
-    assert tmp_entries(tmp_path) == []
-
-
 # --- agent runs -----------------------------------------------------------------------------
 
 
@@ -300,7 +270,7 @@ def test_a_signal_during_a_probe_stops_the_session_and_clears_the_marker(
     os.kill(proc.pid, signal.SIGTERM)
     code, out, err = finish(proc)
     assert code == 128 + signal.SIGTERM
-    assert b"Traceback" not in err and out == b""
+    assert err == b"" and out == b""  # nothing printed, on stdout or stderr
     assert fake.unforgotten() == []
     assert rows(sdir_of(tmp_path), "SELECT * FROM agent_slots") == []
     assert rows(sdir_of(tmp_path), "SELECT key FROM meta WHERE key LIKE 'probe_%'") == []
@@ -338,7 +308,7 @@ def test_a_signal_between_checks_ends_the_run_with_no_decision(
         capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
     )
     assert code == 128 + signal.SIGHUP and out == ""
-    assert err == "gatectl: terminated by SIGHUP\n"
+    assert err == ""  # not a TTY: nothing human on stderr
     assert calls == ["r"]  # the second check never ran
     assert rows(sdir, "SELECT * FROM decisions") == []
     [event] = log_lines(sdir)
@@ -350,10 +320,26 @@ def test_a_signal_between_checks_ends_the_run_with_no_decision(
     assert "decision_id" not in event
 
 
+def test_the_terminated_line_goes_to_stderr_on_a_tty(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_stderr_is_tty", lambda: True)
+    rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "exists"}], "then": "deny"}
+    cfg = config_file(tmp_path, {"policies": {"p": {"checks": [rule]}}})
+    real = rules.run_rule
+    monkeypatch.setattr(rules, "run_rule", lambda *a: (_fire(signal.SIGHUP), real(*a))[1])
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert (code, out, err) == (128 + signal.SIGHUP, "", "gatectl: terminated by SIGHUP\n")
+
+
 def test_quiet_silences_the_stderr_line_only(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_stderr_is_tty", lambda: True)
     rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "exists"}], "then": "deny"}
     cfg = config_file(tmp_path, {"policies": {"p": {"checks": [rule]}}})
     real = rules.run_rule
@@ -423,3 +409,280 @@ def test_the_session_passes_cancel_to_start_status_and_exec_but_not_to_the_clean
     assert by_verb["start"] and by_verb["exec"] and by_verb["status"]
     assert not any(flag for verb, flag in seen if verb in ("list", "stop", "forget"))
     assert sdir.exists()
+
+
+# --- in process: the window after the decision, and the other review items -------------------
+
+
+@pytest.fixture
+def outside_handlers() -> Any:
+    saved = {s: signal.getsignal(s) for s in SIGS}
+
+    def stop(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    for sig in SIGS:
+        signal.signal(sig, stop)
+    yield
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)
+
+
+def _shadow_deny(
+    tmp_path: Path, state: str | None = None, capsys: pytest.CaptureFixture[str] | None = None
+) -> str:
+    rule = {"name": "r", "type": "rule", "when": [{"path": "ci", "op": "exists"}], "then": "deny"}
+    path = config_file(tmp_path, {"policies": {"p": {"checks": [rule]}}})
+    if state is not None:
+        assert capsys is not None
+        do_set(capsys, path, "p", state)
+    return path
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_signal_after_the_commit_before_the_print_changes_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outside_handlers: None,
+    sig: int,
+) -> None:
+    sdir = isolate(monkeypatch, tmp_path)
+    cfg = _shadow_deny(tmp_path)
+    real_emit = cli._emit
+
+    def late(result: Any, *, json_mode: bool) -> int:
+        _fire(sig)
+        return real_emit(result, json_mode=json_mode)
+
+    monkeypatch.setattr(cli, "_emit", late)
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    doc = json.loads(out)
+    assert code == 0 and doc["decision"] == "deny" and doc["shadow"] is True
+    assert len(rows(sdir, "SELECT id FROM decisions WHERE id = ?", doc["decision_id"])) == 1
+    assert "terminated" not in [e["event"] for e in log_lines(sdir)]
+
+
+def test_a_signal_during_after_detach_changes_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outside_handlers: None,
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    cfg = _shadow_deny(tmp_path)
+    monkeypatch.setattr(
+        engine,
+        "_post_decision",
+        lambda *a: lambda: _fire(signal.SIGTERM),  # noqa: ARG005
+    )
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert code == 0 and json.loads(out)["decision"] == "deny"
+
+
+def test_a_second_signal_while_the_terminated_line_is_written_keeps_the_first_exit_code(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outside_handlers: None,
+) -> None:
+    isolate(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "_stderr_is_tty", lambda: True)
+    cfg = _shadow_deny(tmp_path)
+    real_rule, real_write = rules.run_rule, cli._write
+    monkeypatch.setattr(rules, "run_rule", lambda *a: (_fire(signal.SIGHUP), real_rule(*a))[1])
+
+    def write(stream: Any, text: str) -> Any:
+        if "terminated" in text:
+            _fire(signal.SIGINT)
+        return real_write(stream, text)
+
+    monkeypatch.setattr(cli, "_write", write)
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert code == 128 + signal.SIGHUP and out == ""
+    assert "Traceback" not in err and "terminated by SIGHUP" in err
+
+
+@pytest.mark.parametrize("state", [None, "enforced"])
+def test_an_error_after_the_commit_is_not_turned_into_a_termination(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    outside_handlers: None,
+    state: str | None,
+) -> None:
+    sdir = isolate(monkeypatch, tmp_path)
+    cfg = _shadow_deny(tmp_path, state, capsys)
+    committed = {"yes": False}
+    real_transact = store_mod.Store.transact
+
+    def transact(self: Any, body: Any, *a: Any, **k: Any) -> Any:
+        got = real_transact(self, body, *a, **k)
+        committed["yes"] = True
+        _fire(signal.SIGTERM)
+        return got
+
+    def changed(*_a: Any, **_k: Any) -> bool:
+        if committed["yes"]:
+            raise RuntimeError("after the commit")
+        return False
+
+    monkeypatch.setattr(store_mod.Store, "transact", transact)
+    monkeypatch.setattr(engine, "_changed", changed)
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert len(rows(sdir, "SELECT id FROM decisions")) == 1  # the decision stands
+    assert code != 128 + signal.SIGTERM
+    if state is None:  # shadow: the normal failure answer, exit 0, with the would-be decision
+        assert code == 0 and json.loads(out)["error"]["code"] == "internal"
+    else:
+        assert code == 1
+    assert "terminated" not in [e["event"] for e in log_lines(sdir)]
+
+
+def test_an_exception_with_a_signal_pending_is_a_termination(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sdir = isolate(monkeypatch, tmp_path)
+    cfg = _shadow_deny(tmp_path)
+
+    def broken(_run: Any) -> Any:
+        _fire(signal.SIGINT)
+        raise RuntimeError("while stopping")
+
+    monkeypatch.setattr(engine, "_decide", broken)
+    code, out, err = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert (code, out) == (128 + signal.SIGINT, "")
+    assert rows(sdir, "SELECT * FROM decisions") == []
+    assert [e["event"] for e in log_lines(sdir)] == ["terminated"]
+
+
+def test_a_signal_inside_the_record_checkpoint_leaves_no_decision(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir = isolate(monkeypatch, tmp_path)
+    cfg = _shadow_deny(tmp_path)
+    real = store_mod.Store.transact
+
+    def transact(self: Any, body: Any, *a: Any, **k: Any) -> Any:
+        def fired() -> Any:
+            _fire(signal.SIGTERM)  # arrives just before the body's own checkpoint
+            return body()
+
+        return real(self, fired, *a, **k)
+
+    monkeypatch.setattr(store_mod.Store, "transact", transact)
+    code, out, _ = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert (code, out) == (128 + signal.SIGTERM, "")
+    assert rows(sdir, "SELECT * FROM decisions") == []
+
+
+def test_a_signal_after_the_record_checkpoint_still_commits_with_the_decisions_code(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdir = isolate(monkeypatch, tmp_path)
+    cfg = _shadow_deny(tmp_path, "enforced", capsys)
+    real = store_mod.Store.insert_decision
+
+    def insert(self: Any, row: Any) -> Any:
+        _fire(signal.SIGTERM)  # after the checkpoint, inside the transaction
+        return real(self, row)
+
+    monkeypatch.setattr(store_mod.Store, "insert_decision", insert)
+    code, out, _ = run(
+        capsys, ["check", "p", "--config", cfg, "--input", write_input(tmp_path, INPUT)]
+    )
+    assert code == 11 and json.loads(out)["decision"] == "deny"
+    assert len(rows(sdir, "SELECT id FROM decisions")) == 1
+
+
+def test_the_slot_wait_stops_at_a_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(slots, "try_acquire", lambda *a, **k: None)
+    sleeps: list[float] = []
+    cancelled = iter([False, False, True])
+    got = slots.wait_for_slot(
+        None,  # type: ignore[arg-type]
+        decision_id="gd-x",
+        max_parallel=1,
+        expires_at=None,  # type: ignore[arg-type]
+        launch_window=lambda: 100.0,
+        min_start_budget=1.0,
+        sleep=sleeps.append,
+        cancel=lambda: next(cancelled),
+    )
+    assert got is None and len(sleeps) == 2  # it polled twice, then the cancel ended it
+
+
+def test_the_slot_wait_without_a_cancel_polls_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(slots, "try_acquire", lambda *a, **k: None)
+    sleeps: list[float] = []
+    got = slots.wait_for_slot(
+        None,  # type: ignore[arg-type]
+        decision_id="gd-x",
+        max_parallel=1,
+        expires_at=None,  # type: ignore[arg-type]
+        launch_window=lambda: 100.0,
+        min_start_budget=1.0,
+        sleep=sleeps.append,
+        max_wait=0.0,
+        cancel=None,
+    )
+    assert got is None and sleeps == []
+
+
+def test_a_probe_that_cannot_clear_its_marker_says_so_in_the_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gatectl import probe  # noqa: PLC0415
+
+    sdir = isolate(monkeypatch, tmp_path)
+    fake = Fake(tmp_path)
+    cfg = config_file(tmp_path, config(fake, checks=[agent_check(timeout="30s")]))
+
+    def attempt(*_a: Any, **_k: Any) -> Any:
+        _fire(signal.SIGTERM)
+        return probe.ProbeResult(None, None, None, False, "x")
+
+    monkeypatch.setattr(probe, "_attempt", attempt)
+    monkeypatch.setattr(probe, "_clear_marker", lambda _store: False)
+    code, out, err = run(capsys, ["validate", "--probe", "--config", cfg, "--json"])
+    assert (code, out, err) == (128 + signal.SIGTERM, "", "")
+    [event] = log_lines(sdir)
+    assert event["event"] == "terminated"
+    assert event["data"] == {
+        "signal": "SIGTERM",
+        "command": "validate --probe",
+        "marker_cleared": False,
+    }
+
+
+def test_a_probe_that_clears_its_marker_does_not_flag_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gatectl import probe  # noqa: PLC0415
+
+    sdir = isolate(monkeypatch, tmp_path)
+    fake = Fake(tmp_path)
+    cfg = config_file(tmp_path, config(fake, checks=[agent_check(timeout="30s")]))
+
+    def attempt(*_a: Any, **_k: Any) -> Any:
+        _fire(signal.SIGTERM)
+        return probe.ProbeResult(None, None, None, False, "x")
+
+    monkeypatch.setattr(probe, "_attempt", attempt)
+    run(capsys, ["validate", "--probe", "--config", cfg, "--json"])
+    [event] = log_lines(sdir)
+    assert event["data"] == {"signal": "SIGTERM", "command": "validate --probe"}

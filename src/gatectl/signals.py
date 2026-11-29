@@ -10,12 +10,20 @@ points where they can stop what they started (interface.md, Check order, Signals
 ``cli.main`` turns it into the exit code 128 plus the signal number.
 
 Handlers can only be installed from the main thread; elsewhere the trap is inert (never set).
+
+The trap must outlive the decision: ``cli.main`` wraps its work in ``holding()`` and the engine
+and the probe enter their trap through ``install()``, which hands it to that holder, so the
+handlers stay flag-only until the result is printed, ``after_detach`` ran and the last stderr
+line is written. A signal that arrives after the answer exists changes nothing. Before the
+engine installs its trap (the state is not known yet) nothing is trapped.
 """
 
 from __future__ import annotations
 
+import contextlib
 import signal
 import threading
+from collections.abc import Iterator
 from types import FrameType, TracebackType
 from typing import Any
 
@@ -85,3 +93,26 @@ class Trap:
             except (OSError, ValueError, TypeError):  # None: installed from C, not restorable
                 pass
         self._saved.clear()
+
+
+_holder: contextlib.ExitStack | None = None
+
+
+@contextlib.contextmanager
+def holding() -> Iterator[None]:
+    """Keep every trap installed through ``install`` alive until this block ends."""
+    global _holder  # noqa: PLW0603 - one process-wide holder, set by the entry point
+    stack = contextlib.ExitStack()
+    previous, _holder = _holder, stack
+    try:
+        yield
+    finally:
+        _holder = previous
+        stack.close()
+
+
+def install(local: contextlib.ExitStack) -> Trap:
+    """Install a ``Trap``; it ends with the enclosing ``holding()`` block when there is one, else
+    with ``local`` (a caller that is not ``cli.main``)."""
+    stack = _holder if _holder is not None else local
+    return stack.enter_context(Trap())

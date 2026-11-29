@@ -21,6 +21,7 @@ the artifact's ``reasons``) and no config value is echoed.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -149,14 +150,17 @@ def run_probe(loaded: LoadedConfig, env: Env) -> ProbeResult:
 
     store = store_mod.open_store(create=True)
     assert store is not None
-    with store, signals.Trap() as trap:
+    with store, contextlib.ExitStack() as local:
+        trap = signals.install(local)
         result = _attempt(loaded, env, store, cfg, window, trap.is_set)
         if trap.is_set():  # stopped by a signal: a failed probe in every respect, then out
-            _clear_marker(store)
-            audit_log = audit.log_record(
-                level="info", event="terminated",
-                data={"signal": signals.name_of(trap.signum or 0), "command": "validate --probe"},
-            )  # fmt: skip
+            data: dict[str, Any] = {
+                "signal": signals.name_of(trap.signum or 0),
+                "command": "validate --probe",
+            }
+            if not _clear_marker(store):  # best effort here: the exit stays 128 + n
+                data["marker_cleared"] = False
+            audit_log = audit.log_record(level="info", event="terminated", data=data)
             try:
                 audit.append_log(audit_log)
             except Exception:  # noqa: S110 - a log that cannot be written changes nothing

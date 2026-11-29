@@ -147,3 +147,23 @@ def test_an_unreadable_state_database_is_exit_1_in_both_states(
     code, out, err = run(capsys, ["check", "p", "--config", config, "--input", bad(tmp_path)])
     assert code == 1 and err.startswith("gatectl: internal p")
     assert json.loads(out)["error"]["code"] == "internal"
+
+
+def test_a_failed_audit_append_and_a_failed_log_write_leave_the_shadow_answer_standing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    sdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = cfg(tmp_path)
+    do_set(capsys, config, "p", "shadow")
+
+    def boom(*_: Any, **__: Any) -> Any:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(audit, "_open", boom)  # audit.jsonl and log.jsonl both
+    got, doc, err = do_check(capsys, config, "p", "--input", bad(tmp_path))
+    assert got == 0 and doc["error"]["code"] == "internal" and "decision_id" not in doc
+    assert (doc["decision"], doc["reason"]) == ("deny", "check_denied")
+    assert "Traceback" not in err and os.strerror(errno.ENOSPC) not in json.dumps(doc) + err
+    assert decisions(sdir) == []

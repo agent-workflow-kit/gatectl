@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import json
+import signal
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1001,12 +1002,16 @@ def test_an_interrupt_during_the_run_still_forgets_the_session_and_frees_everyth
     limits_env(monkeypatch, tracker)
 
     def interrupted(_raw: Any, *, threshold: float) -> Any:
-        raise KeyboardInterrupt
+        handler = signal.getsignal(signal.SIGINT)  # the trap's: a real SIGINT only sets a flag
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        return agentjudge.Judgement("allow", "all_passed", "stand-in")
 
     monkeypatch.setattr(agentjudge, "judge", interrupted)
     path = config_file(tmp_path, config(fake))
     argv = ["check", "p", "--config", path, "--input", write_input(tmp_path, INPUT)]
     assert cli.main(argv) == 130  # no traceback: the interrupt is an exit code now
+    assert [e["event"] for e in log_lines(sdir)] == ["terminated"]
     assert fake.unforgotten() == []
     assert fake.verbs().count("forget") == 1
     nothing_left(sdir)
