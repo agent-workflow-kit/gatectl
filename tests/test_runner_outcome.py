@@ -317,14 +317,24 @@ def test_hostile_grandchild_ignoring_sigterm_escalates_and_leaves_nothing(
     )
     result: list[ScriptOutcome] = []
     t = threading.Thread(
-        target=lambda: result.append(go(tracker, code, str(tmp_path), timeout=0.8))
+        # Ended by ``cancel`` once the grandchild has set up, not by a short timeout that could
+        # fire before it starts; the real ``timeout`` path is covered in test_runner_process.
+        target=lambda: result.append(
+            go(
+                tracker,
+                code,
+                str(tmp_path),
+                timeout=60.0,
+                cancel=lambda: (tmp_path / "gc").exists() and (tmp_path / "gc").stat().st_size > 0,
+            )
+        )
     )
     t.start()
     gc = read_pid(tmp_path / "gc")
     tracker.track_pid(gc, cmdline_contains=str(tmp_path).encode())
     t.join(30)
     assert not t.is_alive()
-    assert (result[0].verdict, result[0].reason) == ("escalate", "timeout")
+    assert (result[0].verdict, result[0].reason) == ("escalate", "check_error")
     assert tracker.wait_dead(gc, 5)
 
 
